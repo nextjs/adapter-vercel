@@ -8,7 +8,7 @@ type AdapterRouting = Parameters<
 type AdapterRoute = AdapterRouting['beforeFiles'][0];
 
 /** Go handlers derive route parameters from the supplied pathname. */
-export function removeGoRouteParams(
+function removeGoRouteParams(
   destination: string | undefined
 ): string | undefined {
   if (!destination) return destination;
@@ -28,6 +28,41 @@ export function removeGoRouteParams(
     (query ? `?${query}` : '') +
     destination.slice(queryEnd)
   );
+}
+
+/**
+ * Forward the pathname that selected the Go handler after rewrites. Its
+ * net/http mux matches the request URL to populate path parameters.
+ */
+export function toGoDynamicRoute(
+  route: RouteWithSrc,
+  preserveTrailingSlash = false
+): RouteWithSrc {
+  // An empty optional rewrite parameter can leave a trailing delimiter.
+  // In the default slash mode, match it without forwarding it to the handler.
+  const optionalSlash = '(?:/)?';
+  const trailingSlash =
+    !preserveTrailingSlash && route.src.endsWith(`${optionalSlash}$`)
+      ? optionalSlash
+      : '';
+  // Next.js supplies an anchored pathname regex that can begin with an
+  // optional slash. Keep the request's leading slash outside the capture,
+  // including when the first segment is a root optional catch-all.
+  const pattern = route.src
+    .slice(1, -1 - trailingSlash.length)
+    .replace(/^\[\/\]\?/, '')
+    .replace(/^(\(\?:)?\//, '$1');
+
+  return {
+    ...route,
+    src: `^/(${pattern})${trailingSlash}$`,
+    // Adding capture group 1 shifts numeric references (e.g. the RSC suffix).
+    dest: removeGoRouteParams(route.dest)?.replace(
+      /\$([1-9]\d*)/g,
+      (_, index: string) => `$${Number(index) + 1}`
+    ),
+    transforms: [{ type: 'request.path', op: 'set', args: '/$1' }],
+  };
 }
 
 export function modifyWithRewriteHeaders(

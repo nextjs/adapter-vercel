@@ -22,7 +22,7 @@ import {
   modifyWithRewriteHeaders,
   normalizeNextDataRoutes,
   normalizeRewrites,
-  removeGoRouteParams,
+  toGoDynamicRoute,
 } from './routing';
 import { generateToolbarScript } from './toolbar';
 import { defaultTracingWasInjected, injectDefaultTracing } from './tracing';
@@ -389,15 +389,21 @@ const myAdapter: NextAdapter = {
           (!otherPathnames.has(sourcePath) &&
             sourcePath.endsWith('.rsc') &&
             goPathnames.has(sourcePath.slice(0, -4))));
-      dynamicRoutes.push({
+      const dynamicRoute: RouteWithSrc = {
         src: route.sourceRegex,
-        dest: isGoRoute
-          ? removeGoRouteParams(route.destination)
-          : route.destination,
+        dest: route.destination,
         check: true,
         has: route.has,
         missing: route.missing,
-      });
+      };
+      dynamicRoutes.push(
+        isGoRoute
+          ? toGoDynamicRoute(
+              dynamicRoute,
+              config.trailingSlash || config.skipTrailingSlashRedirect
+            )
+          : dynamicRoute
+      );
     }
 
     vercelConfig.routes = [
