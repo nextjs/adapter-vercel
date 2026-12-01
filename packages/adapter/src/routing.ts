@@ -8,7 +8,7 @@ type AdapterRouting = Parameters<
 type AdapterRoute = AdapterRouting['beforeFiles'][0];
 
 /** Go handlers derive route parameters from the supplied pathname. */
-function removeGoRouteParams(
+export function removeGoRouteParams(
   destination: string | undefined
 ): string | undefined {
   if (!destination) return destination;
@@ -28,32 +28,6 @@ function removeGoRouteParams(
     (query ? `?${query}` : '') +
     destination.slice(queryEnd)
   );
-}
-
-export const GO_ROUTE_PATH_HEADER = 'x-nextjs-go-route-path';
-
-/** Preserve the request URL and pass the matched pathname only for params. */
-export function toGoDynamicRoute(route: RouteWithSrc): RouteWithSrc {
-  return {
-    ...route,
-    // Next supplies an anchored regexp. Capture its full match without
-    // rebuilding the path from parameters, which can lose encoded slashes.
-    src: `^(${route.src.slice(1, -1)})$`,
-    // The extra capture shifts numeric destination references such as the
-    // .rsc suffix. Named references keep their original names.
-    dest: removeGoRouteParams(route.dest)?.replace(
-      /\$([1-9]\d*)/g,
-      (_, index: string) => `$${Number(index) + 1}`
-    ),
-    transforms: [
-      {
-        type: 'request.headers',
-        op: 'set',
-        target: { key: GO_ROUTE_PATH_HEADER },
-        args: '$1',
-      },
-    ],
-  };
 }
 
 export function modifyWithRewriteHeaders(

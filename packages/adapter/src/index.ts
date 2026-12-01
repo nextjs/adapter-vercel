@@ -19,11 +19,10 @@ import {
   extractHeaders,
   extractOnMatchRoutes,
   extractRedirects,
-  GO_ROUTE_PATH_HEADER,
   modifyWithRewriteHeaders,
   normalizeNextDataRoutes,
   normalizeRewrites,
-  toGoDynamicRoute,
+  removeGoRouteParams,
 } from './routing';
 import { generateToolbarScript } from './toolbar';
 import { defaultTracingWasInjected, injectDefaultTracing } from './tracing';
@@ -54,9 +53,9 @@ const myAdapter: NextAdapter = {
     }
 
     if (ctx.phase === PHASE_PRODUCTION_BUILD) {
-      // Opt in only for builds that remove the client header and replace it
-      // with the route matcher result below.
-      process.env.NEXT_PRIVATE_GO_ROUTE_PATH_HEADER = '1';
+      // Only retain the parameter query on outputs whose compiled worker
+      // acknowledges this opt-in.
+      process.env.NEXT_PRIVATE_GO_ROUTE_PARAMS = '1';
       config.experimental.supportsImmutableAssets =
         // Default to true, allow users to opt-out
         (config.experimental.supportsImmutableAssets ?? true) &&
@@ -359,7 +358,14 @@ const myAdapter: NextAdapter = {
     const onMatchRoutes = extractOnMatchRoutes(routing);
 
     const dynamicRoutes: RouteWithSrc[] = [];
-    const goPathnames = new Set(goOutputs.map((output) => output.pathname));
+    const acceptsGoRouteParams = (output: (typeof goOutputs)[number]) =>
+      'goRouteParams' in output && output.goRouteParams === 'query';
+    const hasGoRouteParams = goOutputs.some(acceptsGoRouteParams);
+    const legacyGoPathnames = new Set(
+      goOutputs
+        .filter((output) => !acceptsGoRouteParams(output))
+        .map((output) => output.pathname)
+    );
     const otherPathnames = new Set(
       [...nodeOutputs, ...edgeOutputs].map((output) => output.pathname)
     );
@@ -387,22 +393,21 @@ const myAdapter: NextAdapter = {
         ? path.posix.join('/', config.basePath || '', route.source)
         : undefined;
       // The producer also emits an RSC-suffixed rule for each App Router route.
-      const isGoRoute =
+      const isLegacyGoRoute =
         sourcePath &&
-        (goPathnames.has(sourcePath) ||
+        (legacyGoPathnames.has(sourcePath) ||
           (!otherPathnames.has(sourcePath) &&
             sourcePath.endsWith('.rsc') &&
-            goPathnames.has(sourcePath.slice(0, -4))));
-      const dynamicRoute: RouteWithSrc = {
+            legacyGoPathnames.has(sourcePath.slice(0, -4))));
+      dynamicRoutes.push({
         src: route.sourceRegex,
-        dest: route.destination,
+        dest: isLegacyGoRoute
+          ? removeGoRouteParams(route.destination)
+          : route.destination,
         check: true,
         has: route.has,
         missing: route.missing,
-      };
-      dynamicRoutes.push(
-        isGoRoute ? toGoDynamicRoute(dynamicRoute) : dynamicRoute
-      );
+      });
     }
 
     vercelConfig.routes = [
@@ -416,18 +421,17 @@ const myAdapter: NextAdapter = {
         - User rewrites
         - Builder rewrites
       */
-      ...(goOutputs.length
+      ...(hasGoRouteParams
         ? [
             {
               src: '^/.*$',
               continue: true,
-              transforms: [
-                {
-                  type: 'request.headers' as const,
-                  op: 'delete' as const,
-                  target: { key: GO_ROUTE_PATH_HEADER },
-                },
-              ],
+              // Only the router may supply the reserved query parameters.
+              transforms: ['nxtP', 'nxtI'].map((prefix) => ({
+                type: 'request.query' as const,
+                op: 'delete' as const,
+                target: { key: { pre: prefix, neq: prefix } },
+              })),
             },
           ]
         : []),
