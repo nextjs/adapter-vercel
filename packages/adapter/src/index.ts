@@ -316,6 +316,7 @@ const myAdapter: NextAdapter = {
     await handleGoOutputs(goOutputs, {
       config,
       projectDir,
+      repoRoot,
       nextVersion,
       vercelOutputDir,
     });

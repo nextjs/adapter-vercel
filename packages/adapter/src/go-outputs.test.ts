@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   collectGoRouteOutputs,
   type GoMiddlewareOutput,
+  type GoOutput,
   type GoRouteOutput,
   handleGoOutputs,
 } from './go-outputs';
@@ -35,7 +36,9 @@ describe('hosted Go route outputs', () => {
   };
 
   beforeEach(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-go-'));
+    root = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-go-'))
+    );
     projectDir = path.join(root, 'project');
     vercelOutputDir = path.join(projectDir, '.next', 'output');
     await fs.mkdir(projectDir, { recursive: true });
@@ -119,13 +122,69 @@ describe('hosted Go route outputs', () => {
     return collectGoRouteOutputs(outputs);
   }
 
-  function handle(outputs: GoRouteOutput[], config = {}) {
+  function handle(outputs: GoOutput[], config = {}) {
     return handleGoOutputs(outputs, {
       projectDir,
+      repoRoot: root,
       vercelOutputDir,
       nextVersion: '16.3.0-canary.96',
       config,
     });
+  }
+
+  async function proxyOutputWithNodeTraces(): Promise<GoMiddlewareOutput> {
+    const nextDir = path.join(projectDir, 'node_modules/next');
+    const setupNodeEnv = path.join(
+      nextDir,
+      'dist/build/adapter/setup-node-env.external.js'
+    );
+    const nextPackageJson = path.join(
+      path.dirname(vercelOutputDir),
+      'package.json'
+    );
+    await Promise.all([
+      fs.mkdir(path.dirname(setupNodeEnv), { recursive: true }),
+      fs.mkdir(path.dirname(nextPackageJson), { recursive: true }),
+    ]);
+    await Promise.all([
+      fs.writeFile(path.join(projectDir, 'proxy.go'), 'package main'),
+      fs.writeFile(path.join(nextDir, 'package.json'), '{"name":"next"}'),
+      fs.writeFile(setupNodeEnv, '// Node environment setup'),
+      fs.writeFile(nextPackageJson, '{"type":"commonjs"}'),
+    ]);
+    return {
+      ...output(),
+      type: AdapterOutputType.MIDDLEWARE,
+      id: '/_middleware',
+      pathname: '/_middleware',
+      sourcePage: '/proxy',
+      assets: {
+        [path.relative(root, path.join(nextDir, 'setup-node-env.js'))]:
+          setupNodeEnv,
+        [path.relative(root, nextPackageJson)]: nextPackageJson,
+      },
+      config: { matchers: [] },
+    };
+  }
+
+  /** Adds the hook and traced chunks of a build with an instrumentation hook. */
+  async function addInstrumentationTraces(middleware: GoMiddlewareOutput) {
+    const serverDir = path.join(path.dirname(vercelOutputDir), 'server');
+    const traced = ['chunks/[turbopack]_runtime.js', 'chunks/hook.js'];
+    await fs.mkdir(path.join(serverDir, 'chunks'), { recursive: true });
+    await Promise.all([
+      fs.writeFile(
+        path.join(serverDir, 'instrumentation.js.nft.json'),
+        JSON.stringify({ version: 1, files: traced })
+      ),
+      ...['instrumentation.js', ...traced].map((file) =>
+        fs.writeFile(path.join(serverDir, file), '// Node instrumentation')
+      ),
+    ]);
+    for (const file of ['instrumentation.js', ...traced]) {
+      const source = path.join(serverDir, file);
+      middleware.assets[path.relative(root, source)] = source;
+    }
   }
 
   function imageDigest(binary: string) {
@@ -441,6 +500,7 @@ describe('hosted Go route outputs', () => {
       await handleGoOutputs([middleware], {
         config: { basePath: src ? '/_middleware' : '' } as never,
         projectDir,
+        repoRoot: root,
         nextVersion: '16.5.0',
         vercelOutputDir,
       });
@@ -968,35 +1028,91 @@ describe('hosted Go route outputs', () => {
     ]);
   });
 
-  it('rejects middleware assets when the packager selects a container', async () => {
-    await fs.writeFile(path.join(projectDir, 'proxy.go'), 'package main');
-    await writePackager('exports.container = true;');
-    const middleware: GoMiddlewareOutput = {
-      ...output(),
-      type: AdapterOutputType.MIDDLEWARE,
-      id: '/_middleware',
-      pathname: '/_middleware',
-      sourcePage: '/proxy',
-      assets: { 'data/message.txt': assetPath },
-      config: { matchers: [] },
-    };
-    await expect(
-      handleGoOutputs([middleware], {
-        projectDir,
+  it.each([false, true])(
+    'omits Next.js Node bootstrap traces from container middleware (OCI layout=%s)',
+    async (layout) => {
+      const middleware = await proxyOutputWithNodeTraces();
+      await writePackager('exports.container = true;', layout);
+      await handle([middleware]);
+
+      const config = await readConfig('_middleware');
+      expect(config).toMatchObject({
+        runtime: 'container',
+        runtimeLanguage: 'go',
+        handler: layout
+          ? imageDigest('precompiled application')
+          : imageHandler('precompiled application'),
+      });
+      const functionDir = path.join(
         vercelOutputDir,
-        nextVersion: '16.5.0',
-        config: {},
-      })
-    ).rejects.toThrow(
+        'functions/_middleware.func'
+      );
+      expect((await fs.readdir(functionDir)).sort()).toEqual(
+        layout ? ['.vc-config.json', 'image'] : ['.vc-config.json']
+      );
+    }
+  );
+
+  it.each([
+    'application asset',
+    'aliased bootstrap file',
+    'replaced bootstrap file',
+  ] as const)(
+    'rejects a separate %s when the packager selects a container for middleware',
+    async (kind) => {
+      const middleware = await proxyOutputWithNodeTraces();
+      await writePackager('exports.container = true;');
+      const [stubDestination, stubSource] = Object.entries(
+        middleware.assets
+      )[0];
+      if (kind === 'replaced bootstrap file') {
+        middleware.assets[stubDestination] = assetPath;
+      } else {
+        middleware.assets['data/message.txt'] =
+          kind === 'aliased bootstrap file' ? stubSource : assetPath;
+      }
+      await expect(handle([middleware])).rejects.toThrow(
+        /proxy.go cannot include separate assets because it runs as a container image.*go:embed/
+      );
+      expect(await calls()).toEqual([
+        { prepare: binaryPath, type: 'middleware' },
+        { close: true },
+      ]);
+      await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    }
+  );
+
+  it('omits the Next.js instrumentation hook and its traced files from container middleware', async () => {
+    const middleware = await proxyOutputWithNodeTraces();
+    await addInstrumentationTraces(middleware);
+    await writePackager('exports.container = true;');
+    await handle([middleware]);
+
+    expect(await readConfig('_middleware')).toMatchObject({
+      runtime: 'container',
+      runtimeLanguage: 'go',
+    });
+    expect(
+      await fs.readdir(path.join(vercelOutputDir, 'functions/_middleware.func'))
+    ).toEqual(['.vc-config.json']);
+  });
+
+  it('rejects a server file that the instrumentation trace does not list', async () => {
+    const middleware = await proxyOutputWithNodeTraces();
+    await addInstrumentationTraces(middleware);
+    await writePackager('exports.container = true;');
+    const untraced = path.join(
+      path.dirname(vercelOutputDir),
+      'server/chunks/untraced.js'
+    );
+    await fs.writeFile(untraced, '// Not part of the instrumentation hook');
+    middleware.assets[path.relative(root, untraced)] = untraced;
+
+    await expect(handle([middleware])).rejects.toThrow(
       /proxy.go cannot include separate assets because it runs as a container image.*go:embed/
     );
-    expect(await calls()).toEqual([
-      { prepare: binaryPath, type: 'middleware' },
-      { close: true },
-    ]);
-    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
-      code: 'ENOENT',
-    });
   });
 
   it.each([false, true])(
@@ -1020,6 +1136,7 @@ describe('hosted Go route outputs', () => {
         ],
         {
           projectDir,
+          repoRoot: root,
           vercelOutputDir,
           nextVersion: '16.5.0',
           config: {},

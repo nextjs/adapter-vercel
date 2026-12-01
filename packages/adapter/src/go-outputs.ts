@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { getLambdaOptionsFromFunction } from '@vercel/build-utils';
+import {
+  getLambdaOptionsFromFunction,
+  normalizePath,
+} from '@vercel/build-utils';
 import type { AdapterOutput, NextAdapter, NextConfig } from 'next';
 import { AdapterOutputType } from 'next/constants';
 import { getSourceFilePathFromPage, normalizeIndexPathname } from './outputs';
@@ -17,6 +21,14 @@ export type GoOutput = GoRouteOutput | GoMiddlewareOutput;
 type BuildOutputs = Parameters<
   NonNullable<NextAdapter['onBuildComplete']>
 >[0]['outputs'];
+
+type GoOutputContext = {
+  config: NextConfig;
+  projectDir: string;
+  repoRoot: string;
+  nextVersion: string;
+  vercelOutputDir: string;
+};
 
 /** A container image built by the host, in a registry or a staged OCI layout. */
 type PreparedGoContainer = {
@@ -217,6 +229,64 @@ function assertGoAssets(assets: GoOutput['assets']): void {
       }
     }
   }
+}
+
+/**
+ * The instrumentation hook and the files its trace lists. Next.js attaches
+ * them to every Node.js output of a build that has a hook.
+ */
+async function instrumentationHookFiles(distDir: string): Promise<string[]> {
+  const hook = path.join(distDir, 'server', 'instrumentation.js');
+  let trace: { files?: string[] };
+  try {
+    trace = JSON.parse(await fs.readFile(`${hook}.nft.json`, 'utf8'));
+  } catch (error) {
+    // A build without an instrumentation hook has no trace.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return [];
+  }
+  const serverDir = path.dirname(hook);
+  return [
+    hook,
+    ...(trace.files ?? []).map((file) => path.resolve(serverDir, file)),
+  ];
+}
+
+async function hasSeparateContainerAssets(
+  output: GoOutput,
+  { projectDir, repoRoot, vercelOutputDir }: GoOutputContext
+): Promise<boolean> {
+  const assets = Object.entries(output.assets);
+  if (!assets.length) return false;
+  if (output.type !== AdapterOutputType.MIDDLEWARE) return true;
+
+  // Next.js versions that trace Go Proxy like Node middleware add these files.
+  const distDir = path.dirname(vercelOutputDir);
+  const generatedAssets = new Map<string, string>();
+  for (const source of [
+    path.join(distDir, 'package.json'),
+    ...(await instrumentationHookFiles(distDir)),
+  ]) {
+    generatedAssets.set(normalizePath(path.relative(repoRoot, source)), source);
+  }
+  const projectRequire = createRequire(path.join(projectDir, 'package.json'));
+  try {
+    const nextDir = path.dirname(projectRequire.resolve('next/package.json'));
+    const setupStub = path.join(nextDir, 'setup-node-env.js');
+    generatedAssets.set(
+      normalizePath(path.relative(repoRoot, setupStub)),
+      projectRequire.resolve('next/dist/build/adapter/setup-node-env.external')
+    );
+  } catch (error) {
+    // An unresolved stub is not eligible for the generated asset exception.
+    if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND')
+      throw error;
+  }
+  return assets.some(
+    ([destination, source]) =>
+      typeof source !== 'string' ||
+      generatedAssets.get(normalizePath(destination)) !== source
+  );
 }
 
 /** Validate before any output is materialized; Node/Edge retain their existing paths. */
@@ -459,28 +529,13 @@ async function usesSrcAppDirectory(workPath: string): Promise<boolean> {
 
 export async function handleGoOutputs(
   outputs: GoOutput[],
-  {
-    config,
-    projectDir,
-    nextVersion,
-    vercelOutputDir,
-  }: {
-    config: NextConfig;
-    projectDir: string;
-    nextVersion: string;
-    vercelOutputDir: string;
-  }
+  context: GoOutputContext
 ): Promise<void> {
   if (!outputs.length) return;
   const packager = loadGoPackager();
   let closeFailure: { error: unknown } | undefined;
   try {
-    await writeGoFunctions(packager, outputs, {
-      config,
-      projectDir,
-      nextVersion,
-      vercelOutputDir,
-    });
+    await writeGoFunctions(packager, outputs, context);
   } finally {
     try {
       await packager.close?.();
@@ -495,18 +550,9 @@ export async function handleGoOutputs(
 async function writeGoFunctions(
   packager: GoPackager,
   outputs: GoOutput[],
-  {
-    config,
-    projectDir,
-    nextVersion,
-    vercelOutputDir,
-  }: {
-    config: NextConfig;
-    projectDir: string;
-    nextVersion: string;
-    vercelOutputDir: string;
-  }
+  context: GoOutputContext
 ): Promise<void> {
+  const { config, projectDir, nextVersion, vercelOutputDir } = context;
   const builderConfig = JSON.parse(
     process.env.NEXT_ADAPTER_VERCEL_CONFIG || '{}'
   );
@@ -556,7 +602,7 @@ async function writeGoFunctions(
       assertPreparedGoFunction(packaged);
       if ('files' in packaged) {
         assertGoAssets(output.assets);
-      } else if (Object.keys(output.assets).length > 0) {
+      } else if (await hasSeparateContainerAssets(output, context)) {
         throw new Error(
           `Go function ${sourceFile} cannot include separate assets because it runs as a container image. Embed them in the executable, for example with go:embed.`
         );
