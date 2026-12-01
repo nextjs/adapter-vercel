@@ -30,38 +30,29 @@ function removeGoRouteParams(
   );
 }
 
-/**
- * Forward the pathname that selected the Go handler after rewrites. Its
- * net/http mux matches the request URL to populate path parameters.
- */
-export function toGoDynamicRoute(
-  route: RouteWithSrc,
-  preserveTrailingSlash = false
-): RouteWithSrc {
-  // An empty optional rewrite parameter can leave a trailing delimiter.
-  // In the default slash mode, match it without forwarding it to the handler.
-  const optionalSlash = '(?:/)?';
-  const trailingSlash =
-    !preserveTrailingSlash && route.src.endsWith(`${optionalSlash}$`)
-      ? optionalSlash
-      : '';
-  // Next.js supplies an anchored pathname regex that can begin with an
-  // optional slash. Keep the request's leading slash outside the capture,
-  // including when the first segment is a root optional catch-all.
-  const pattern = route.src
-    .slice(1, -1 - trailingSlash.length)
-    .replace(/^\[\/\]\?/, '')
-    .replace(/^(\(\?:)?\//, '$1');
+export const GO_ROUTE_PATH_HEADER = 'x-nextjs-go-route-path';
 
+/** Preserve the request URL and pass the matched pathname only for params. */
+export function toGoDynamicRoute(route: RouteWithSrc): RouteWithSrc {
   return {
     ...route,
-    src: `^/(${pattern})${trailingSlash}$`,
-    // Adding capture group 1 shifts numeric references (e.g. the RSC suffix).
+    // Next supplies an anchored regexp. Capture its full match without
+    // rebuilding the path from parameters, which can lose encoded slashes.
+    src: `^(${route.src.slice(1, -1)})$`,
+    // The extra capture shifts numeric destination references such as the
+    // .rsc suffix. Named references keep their original names.
     dest: removeGoRouteParams(route.dest)?.replace(
       /\$([1-9]\d*)/g,
       (_, index: string) => `$${Number(index) + 1}`
     ),
-    transforms: [{ type: 'request.path', op: 'set', args: '/$1' }],
+    transforms: [
+      {
+        type: 'request.headers',
+        op: 'set',
+        target: { key: GO_ROUTE_PATH_HEADER },
+        args: '$1',
+      },
+    ],
   };
 }
 

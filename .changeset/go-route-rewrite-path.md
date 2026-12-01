@@ -2,4 +2,4 @@
 '@next-community/adapter-vercel': patch
 ---
 
-Forward the resolved pathname to dynamic Go route handlers after Next.js config and proxy rewrites so the handler receives the destination URL and resolves its path parameters correctly.
+Pass routing metadata separately to dynamic Go handlers. Config and proxy rewrites set the resolved params while the handler retains the original request pathname.

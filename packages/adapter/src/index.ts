@@ -19,6 +19,7 @@ import {
   extractHeaders,
   extractOnMatchRoutes,
   extractRedirects,
+  GO_ROUTE_PATH_HEADER,
   modifyWithRewriteHeaders,
   normalizeNextDataRoutes,
   normalizeRewrites,
@@ -53,6 +54,9 @@ const myAdapter: NextAdapter = {
     }
 
     if (ctx.phase === PHASE_PRODUCTION_BUILD) {
+      // Opt in only for builds that remove the client header and replace it
+      // with the route matcher result below.
+      process.env.NEXT_PRIVATE_GO_ROUTE_PATH_HEADER = '1';
       config.experimental.supportsImmutableAssets =
         // Default to true, allow users to opt-out
         (config.experimental.supportsImmutableAssets ?? true) &&
@@ -397,12 +401,7 @@ const myAdapter: NextAdapter = {
         missing: route.missing,
       };
       dynamicRoutes.push(
-        isGoRoute
-          ? toGoDynamicRoute(
-              dynamicRoute,
-              config.trailingSlash || config.skipTrailingSlashRedirect
-            )
-          : dynamicRoute
+        isGoRoute ? toGoDynamicRoute(dynamicRoute) : dynamicRoute
       );
     }
 
@@ -417,6 +416,21 @@ const myAdapter: NextAdapter = {
         - User rewrites
         - Builder rewrites
       */
+      ...(goOutputs.length
+        ? [
+            {
+              src: '^/.*$',
+              continue: true,
+              transforms: [
+                {
+                  type: 'request.headers' as const,
+                  op: 'delete' as const,
+                  target: { key: GO_ROUTE_PATH_HEADER },
+                },
+              ],
+            },
+          ]
+        : []),
       ...priorityRedirects,
 
       // normalize _next/data URL before processing redirects

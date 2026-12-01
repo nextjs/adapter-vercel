@@ -21,7 +21,7 @@
     "@types/picomatch": "2.3.3",
     "@types/webpack-sources": "3.2.0",
     "@vercel/build-utils": "13.6.2",
-    "@vercel/routing-utils": "6.6.1",
+    "@vercel/routing-utils": "5.2.1",
     "async-sema": "3.1.1",
     "bytes": "3.1.2",
     "convert-source-map": "1.8.0",

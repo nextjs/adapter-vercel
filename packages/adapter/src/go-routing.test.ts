@@ -9,7 +9,6 @@ import loadConfig from 'next/dist/server/config';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { GoRouteOutput } from './go-outputs';
 import adapter from './index';
-import { toGoDynamicRoute } from './routing';
 
 type BuildContext = Parameters<NonNullable<NextAdapter['onBuildComplete']>>[0];
 type DynamicRoute = BuildContext['routing']['dynamicRoutes'][number];
@@ -201,7 +200,7 @@ describe('adapter-generated mixed Go and Node routing', () => {
     ['collapsed', false],
     ['split', true],
   ] as const)(
-    'forwards the matched pathname only to Go handlers and preserves function selection (%s, Node RSC output=%s)',
+    'forwards Go route metadata without changing the request URL (%s, Node RSC output=%s)',
     async (form, hasNodeRscOutput) => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), 'go-routing-'));
       roots.push(root);
@@ -350,14 +349,16 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
       if (hasNodeRscOutput) {
         destinations[2] = '/base/native/[id]$2?nxtPid=$nxtPid';
       }
-      const goRouteIndices =
+      const goIndices =
         form === 'split'
           ? [0, 1, ...(hasNodeRscOutput ? [] : [2]), 3, 6, 7, 9]
           : [0, 1, 3, 4];
+      const applyMatch = (route: RouteWithSrc, pathname: string) =>
+        new RegExp(route.src).exec(pathname);
       expect(emittedDynamicRoutes).toHaveLength(dynamicRoutes.length);
       for (const [index, route] of emittedDynamicRoutes.entries()) {
         const input = dynamicRoutes[index];
-        const isGo = goRouteIndices.includes(index);
+        const isGo = goIndices.includes(index);
         expect(route).toEqual({
           src: isGo ? expect.any(String) : input.sourceRegex,
           dest: destinations[index],
@@ -365,45 +366,48 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
           ...(input.has ? { has: input.has } : {}),
           ...(input.missing ? { missing: input.missing } : {}),
           ...(isGo
-            ? { transforms: [{ type: 'request.path', op: 'set', args: '/$1' }] }
+            ? {
+                transforms: [
+                  {
+                    type: 'request.headers',
+                    op: 'set',
+                    target: { key: 'x-nextjs-go-route-path' },
+                    args: '$1',
+                  },
+                ],
+              }
             : {}),
         });
       }
       expect(dynamicRoutes).toEqual(originalRoutes);
-
-      // The rewrite destination is already the pathname seen by the matcher.
-      // Keep the base path and escaped segments rather than rebuilding the
-      // pathname from the parameter values.
-      for (const [pathname, forwarded] of [
-        ['/base/native/123', '/base/native/123'],
-        ['/base/native/a%2Fb', '/base/native/a%2Fb'],
-        [
-          '/base/catch/one%2Ftwo/three%20four',
-          '/base/catch/one%2Ftwo/three%20four',
+      expect(generated.routes[0]).toEqual({
+        src: '^/.*$',
+        continue: true,
+        transforms: [
+          {
+            type: 'request.headers',
+            op: 'delete',
+            target: { key: 'x-nextjs-go-route-path' },
+          },
         ],
-        ['/base/optional', '/base/optional'],
-        ['/base/optional/', '/base/optional'],
-        ['/base/optional/one%2Ftwo', '/base/optional/one%2Ftwo'],
+      });
+      for (const pathname of [
+        '/base/native/123',
+        '/base/catch/one%2Ftwo/three%20four.rsc',
+        '/base/optional/',
       ]) {
-        const route = emittedDynamicRoutes.find((route) =>
-          new RegExp(route.src).test(pathname)
+        const rule = emittedDynamicRoutes.find((route) =>
+          applyMatch(route, pathname)
         );
-        expect(route?.transforms?.[0]?.type).toBe('request.path');
-        const match = new RegExp(route?.src ?? '').exec(pathname);
-        expect(match?.[1]).toBe(forwarded.slice(1));
+        expect(rule?.transforms?.[0]?.type).toBe('request.headers');
+        expect(rule && applyMatch(rule, pathname)?.[1]).toBe(pathname);
       }
-
-      // The suffix reference still selects the same artifact.
-      const match = new RegExp(emittedDynamicRoutes[0].src).exec(
+      const match = applyMatch(
+        emittedDynamicRoutes[0],
         '/base/catch/one%2Ftwo/three%20four.rsc'
       );
       expect(match?.groups?.nxtPslug).toBe('one%2Ftwo/three%20four');
-      expect(
-        emittedDynamicRoutes[0].dest?.replace(
-          /\$(\d+)/g,
-          (_, index) => match?.[Number(index)] ?? ''
-        )
-      ).toBe('/base/catch/[...slug].rsc');
+      expect(match?.[3]).toBe('.rsc');
       const matchingDestination = (pathname: string) =>
         emittedDynamicRoutes.find((route) =>
           new RegExp(route.src).test(pathname)
@@ -482,26 +486,3 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
     }
   );
 });
-
-it.each([false, true])(
-  'forwards the pathname for an optional catch-all at the root (preserveTrailingSlash=%s)',
-  (preserveTrailingSlash) => {
-    const route = toGoDynamicRoute(
-      {
-        src: '^[/]?(?:/(?<nxtPslug>.+?))?(?:/)?$',
-        dest: '/[[...slug]]?nxtPslug=$nxtPslug',
-        check: true,
-      },
-      preserveTrailingSlash
-    );
-    expect(route.transforms).toEqual([
-      { type: 'request.path', op: 'set', args: '/$1' },
-    ]);
-    expect(new RegExp(route.src).exec('/')?.[1]).toBe('');
-    expect(new RegExp(route.src).exec('/one%2Ftwo/three%20four/')?.[1]).toBe(
-      preserveTrailingSlash
-        ? 'one%2Ftwo/three%20four/'
-        : 'one%2Ftwo/three%20four'
-    );
-  }
-);
