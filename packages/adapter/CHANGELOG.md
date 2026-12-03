@@ -1,5 +1,11 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.43
+
+### Patch Changes
+
+- [#180](https://github.com/nextjs/adapter-vercel/pull/180) [`f8ae737`](https://github.com/nextjs/adapter-vercel/commit/f8ae7375de07a875a83247a465ab2fb58fa5deef) Thanks [@styfle](https://github.com/styfle)! - Warn when an `htmlLimitedBots` regex exceeds the 4,096 UTF-8 byte limit for Vercel's deployment matcher with Cache Components.
+
 ## 0.1.0-beta.42
 
 ### Patch Changes
