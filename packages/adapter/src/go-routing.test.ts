@@ -196,12 +196,14 @@ describe('adapter-generated mixed Go and Node routing', () => {
   });
 
   it.each([
-    ['split', false],
-    ['collapsed', false],
-    ['split', true],
+    ['split', false, false],
+    ['collapsed', false, false],
+    ['split', true, false],
+    ['split', false, true],
+    ['collapsed', false, true],
   ] as const)(
-    'omits Go destination parameters and preserves producer matching and Node routing (%s, Node RSC output=%s)',
-    async (form, hasNodeRscOutput) => {
+    'preserves producer matching and keeps Go parameters when supported (%s, Node RSC output=%s, query params=%s)',
+    async (form, hasNodeRscOutput, acceptsGoParams) => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), 'go-routing-'));
       roots.push(root);
       const distDir = path.join(root, '.next');
@@ -241,7 +243,10 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
         '/optional/[[...slug]]',
         '/node/[id].segments/[...slug]',
         '/static-go',
-      ].map((pathname) => goOutput(pathname, binaryPath));
+      ].map((pathname) => ({
+        ...goOutput(pathname, binaryPath),
+        ...(acceptsGoParams ? { goRouteParams: 'query' } : {}),
+      }));
       for (const output of goOutputs) {
         const source = path.join(root, 'app', `${output.sourcePage}.go`);
         await fs.mkdir(path.dirname(source), { recursive: true });
@@ -345,7 +350,9 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
         rewriteIndex + 1,
         hitIndex
       );
-      const destinations = [...expectedDestinations[form]];
+      const destinations = acceptsGoParams
+        ? dynamicRoutes.map((route) => route.destination)
+        : [...expectedDestinations[form]];
       if (hasNodeRscOutput) {
         destinations[2] = '/base/native/[id]$2?nxtPid=$nxtPid';
       }
@@ -366,7 +373,19 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
       }
       // Numeric suffix references retain their capture positions, and the
       // supplied matcher keeps percent-encoded catch-all values untouched.
-      expect(emittedDynamicRoutes[0].dest).toBe('/base/catch/[...slug]$2');
+      if (acceptsGoParams) {
+        expect(generated.routes[0]).toMatchObject({
+          src: '^/.*$',
+          continue: true,
+          transforms: ['nxtP', 'nxtI'].map((prefix) => ({
+            type: 'request.query',
+            op: 'delete',
+            target: { key: { pre: prefix, neq: prefix } },
+          })),
+        });
+      } else {
+        expect(emittedDynamicRoutes[0].dest).toBe('/base/catch/[...slug]$2');
+      }
       const match = new RegExp(emittedDynamicRoutes[0].src).exec(
         '/base/catch/one%2Ftwo/three%20four.rsc'
       );
@@ -380,7 +399,9 @@ exports.prepareGoFunction = async ({ userServerPath, type }) => {
         matchingDestination('/base/node/123.segments/piece.segment.rsc')
       ).toBe('/base/node/[id]$2?nxtPid=$nxtPid');
       expect(matchingDestination('/base/node/123.segments/piece.txt')).toBe(
-        '/base/node/[id].segments/[...slug]'
+        acceptsGoParams
+          ? '/base/node/[id].segments/[...slug]?nxtPid=$nxtPid&nxtPslug=$nxtPslug'
+          : '/base/node/[id].segments/[...slug]'
       );
       const hitEnd = generated.routes.findIndex(
         (route, index) => index > hitIndex && 'handle' in route
