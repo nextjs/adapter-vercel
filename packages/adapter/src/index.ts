@@ -29,19 +29,36 @@ import { defaultTracingWasInjected, injectDefaultTracing } from './tracing';
 import type { VercelConfig } from './types';
 import { escapeStringRegexp, getImagesConfig } from './utils';
 
-// The deployment matcher limits regexes to 4096 UTF-8 bytes. Returning
-// undefined keeps the per-route bot bypass and omits the deployment policy.
-function getHtmlLimitedBotsPattern(config: NextConfigComplete) {
-  const pattern = config.htmlLimitedBots;
-  return Buffer.byteLength(pattern, 'utf8') <= 4096 ? pattern : undefined;
+const MAX_HTML_LIMITED_BOTS_REGEX_BYTES = 4096;
+
+function shouldEmitAfterCacheBypass(
+  config: NextConfigComplete,
+  { warnOnByteLimitExceeded = false } = {}
+) {
+  if (!config.cacheComponents) {
+    return false;
+  }
+
+  const byteLength = Buffer.byteLength(config.htmlLimitedBots, 'utf8');
+  if (byteLength <= MAX_HTML_LIMITED_BOTS_REGEX_BYTES) {
+    return true;
+  }
+  if (warnOnByteLimitExceeded) {
+    console.warn(
+      `The \`htmlLimitedBots\` regex in ${config.configFileName} is ${byteLength} UTF-8 bytes which exceeds the maximum of ${MAX_HTML_LIMITED_BOTS_REGEX_BYTES} bytes. ` +
+        `Some link previews may be missing a title or description. Please reduce the size of htmlLimitedBots and try deploying again.`
+    );
+  }
+  return false;
 }
 
 const myAdapter: NextAdapter = {
   name: 'Vercel',
   getCapabilities({ config }) {
     return {
-      supportsHtmlLimitedBotPrerenders:
-        getHtmlLimitedBotsPattern(config) !== undefined,
+      supportsHtmlLimitedBotPrerenders: shouldEmitAfterCacheBypass(config, {
+        warnOnByteLimitExceeded: true,
+      }),
       supportsPrerenderMethodBypass: true,
     };
   },
@@ -144,30 +161,28 @@ const myAdapter: NextAdapter = {
     const shouldHandleMiddlewareDataResolving = routing.shouldNormalizeNextData;
 
     const i18nConfig = config.i18n;
-    const htmlLimitedBotsRegex = getHtmlLimitedBotsPattern(config);
 
     const vercelConfig: VercelConfig = {
       version: 3,
-      afterCacheBypass:
-        config.cacheComponents && htmlLimitedBotsRegex !== undefined
-          ? [
-              {
-                name: 'HTML Limited Bots',
-                hasAll: [
-                  {
-                    type: 'request.header',
-                    key: 'user-agent',
-                    value: { re: htmlLimitedBotsRegex },
-                  },
-                  {
-                    type: 'cache.response.header',
-                    key: 'x-next-prelude-metadata',
-                    value: { eq: '0' },
-                  },
-                ],
-              },
-            ]
-          : undefined,
+      afterCacheBypass: shouldEmitAfterCacheBypass(config)
+        ? [
+            {
+              name: 'HTML Limited Bots',
+              hasAll: [
+                {
+                  type: 'request.header',
+                  key: 'user-agent',
+                  value: { re: config.htmlLimitedBots },
+                },
+                {
+                  type: 'cache.response.header',
+                  key: 'x-next-prelude-metadata',
+                  value: { eq: '0' },
+                },
+              ],
+            },
+          ]
+        : undefined,
       overrides: {},
       wildcard: i18nConfig?.domains
         ? i18nConfig.domains.map((item) => {

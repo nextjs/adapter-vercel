@@ -43,6 +43,11 @@ const cases = [
     pattern: 'MyHTMLLimitedBot',
     cacheComponents: false,
   },
+  {
+    name: 'an oversized pattern without Cache Components',
+    pattern: 'x'.repeat(4097),
+    cacheComponents: false,
+  },
 ];
 
 describe.each([
@@ -163,7 +168,7 @@ describe.each([
           // overrides.
           delete buildEnv.NEXT_TEST_NATIVE_DIR;
         }
-        await execFileAsync(
+        const { stderr } = await execFileAsync(
           process.execPath,
           [nextRequire.resolve('next/dist/bin/next'), 'build', '--webpack'],
           {
@@ -192,8 +197,23 @@ describe.each([
         ).toBe('APP_PAGE');
         const resolvedPattern = pattern ?? HTML_LIMITED_BOT_UA_RE_STRING;
         expect(context.config.htmlLimitedBots).toBe(resolvedPattern);
-        const botPolicySupported =
-          Buffer.byteLength(resolvedPattern, 'utf8') <= 4096;
+        const patternBytes = Buffer.byteLength(resolvedPattern, 'utf8');
+        const botPolicySupported = cacheComponents && patternBytes <= 4096;
+        const warningPrefix = 'The `htmlLimitedBots` regex in next.config.js';
+        const warnings = stderr
+          .split('\n')
+          .filter((line) => line.includes(warningPrefix));
+        expect(warnings).toEqual(
+          supportsCapabilities && cacheComponents && !botPolicySupported
+            ? [
+                expect.stringMatching(
+                  new RegExp(
+                    `${patternBytes} UTF-8 bytes which exceeds the maximum of 4096 bytes`
+                  )
+                ),
+              ]
+            : []
+        );
         expect(context.capabilities).toEqual(
           supportsCapabilities
             ? {
@@ -208,7 +228,7 @@ describe.each([
             'utf8'
           )
         );
-        if (cacheComponents && botPolicySupported) {
+        if (botPolicySupported) {
           expect(vercelConfig.afterCacheBypass).toEqual([
             {
               name: 'HTML Limited Bots',
