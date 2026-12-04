@@ -8,6 +8,7 @@ import {
   type FuncOutputs,
   handleNodeOutputs,
   handlePrerenderOutputs,
+  handleStaticOutputs,
 } from './outputs';
 
 describe('handleNodeOutputs automatic fetch instrumentation', () => {
@@ -226,6 +227,47 @@ const HTML_CONTENT_TYPE = 'text/html; charset=utf-8';
 const POSTPONED_STATE =
   '46[["slug",["%%drp%%","d"]]][1,{"nav":"Doppelgänger"}]null';
 
+describe('handleStaticOutputs', () => {
+  let projectDir: string;
+
+  beforeEach(async () => {
+    projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-static-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(projectDir, { recursive: true, force: true });
+  });
+
+  it('puts a static file into the output as the file the build wrote', async () => {
+    const filePath = path.join(projectDir, '.next/static/chunks/main.js');
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, 'console.log("main")');
+    const vercelOutputDir = path.join(projectDir, '.next/output');
+
+    await handleStaticOutputs(
+      [
+        {
+          id: 'static-1',
+          type: AdapterOutputType.STATIC_FILE,
+          pathname: '/_next/static/chunks/main.js',
+          filePath,
+        },
+      ],
+      {
+        config: {},
+        vercelConfig: { version: 3, overrides: {} },
+        vercelOutputDir,
+      }
+    );
+
+    const outputPath = path.join(
+      vercelOutputDir,
+      'static/_next/static/chunks/main.js'
+    );
+    expect((await fs.stat(outputPath)).ino).toBe((await fs.stat(filePath)).ino);
+  });
+});
+
 describe('handlePrerenderOutputs', () => {
   let vercelOutputDir: string;
 
@@ -363,6 +405,69 @@ describe('handlePrerenderOutputs', () => {
     expect(contentAfterDeclaredState(contentType, body, RSC_CONTENT_TYPE)).toBe(
       ''
     );
+  });
+
+  describe('a fallback without postponed state', () => {
+    const html = '<!DOCTYPE html><html><body>page</body></html>';
+    let filePath: string;
+    let fallbackPath: string;
+
+    beforeEach(async () => {
+      filePath = path.join(vercelOutputDir, 'source.html');
+      fallbackPath = path.join(
+        vercelOutputDir,
+        'functions',
+        'blog.prerender-fallback.html'
+      );
+      await fs.writeFile(filePath, html);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function writeFallback() {
+      await handlePrerenderOutputs(
+        [
+          makePrerenderOutput({
+            filePath,
+            initialHeaders: { 'content-type': HTML_CONTENT_TYPE },
+          }),
+        ],
+        {
+          config: {},
+          vercelOutputDir,
+          nodeOutputsParentMap,
+          rscContentType: RSC_CONTENT_TYPE,
+          varyHeader: 'rsc',
+        }
+      );
+    }
+
+    // A copy can be a block-sharing clone with nothing in the page cache, so
+    // the fallback has to be the same file as the one the build wrote.
+    it('is the file the build wrote, under a second name', async () => {
+      await writeFallback();
+
+      expect((await fs.stat(fallbackPath)).ino).toBe(
+        (await fs.stat(filePath)).ino
+      );
+    });
+
+    it('is a copy when the file cannot be linked', async () => {
+      vi.spyOn(fs, 'link').mockRejectedValueOnce(
+        Object.assign(new Error('cross-device link not permitted'), {
+          code: 'EXDEV',
+        })
+      );
+
+      await writeFallback();
+
+      expect(await fs.readFile(fallbackPath, 'utf8')).toBe(html);
+      expect((await fs.stat(fallbackPath)).ino).not.toBe(
+        (await fs.stat(filePath)).ino
+      );
+    });
   });
 
   describe('initialMetadata', () => {
