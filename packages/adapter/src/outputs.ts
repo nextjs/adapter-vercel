@@ -56,6 +56,24 @@ const copy = async (src: string, dest: string) => {
   await fse.copy(src, dest);
 };
 
+/**
+ * Gives a file that the build wrote a second name in the output directory.
+ *
+ * A hard link is the same file, so whoever reads the output next finds it in
+ * the page cache, where the build left it. A copy is not: `copyFile` clones the
+ * file on filesystems that share blocks between files, and a clone is a new
+ * file with nothing in the page cache, which its first reader then has to read
+ * back from disk. Falls back to a copy where a link is not possible.
+ */
+const linkOrCopy = async (src: string, dest: string) => {
+  await fse.remove(dest);
+  try {
+    await fs.link(src, dest);
+  } catch {
+    await fse.copy(src, dest);
+  }
+};
+
 const writeLock = new Map<string, Promise<void>>();
 
 const writeIfNotExists = async (filePath: string, content: string) => {
@@ -194,7 +212,7 @@ export async function handleStaticOutputs(
       const destDirectory = path.dirname(destination);
 
       await fs.mkdir(destDirectory, { recursive: true });
-      await copy(output.filePath, destination);
+      await linkOrCopy(output.filePath, destination);
 
       fsSema.release();
     })
@@ -880,8 +898,7 @@ export async function handlePrerenderOutputs(
           // if postponed state is not present we write the fallback file above
           !output.fallback.postponedState
         ) {
-          // we use link to avoid copying files un-necessarily
-          await copy(output.fallback.filePath, prerenderFallbackPath);
+          await linkOrCopy(output.fallback.filePath, prerenderFallbackPath);
         }
 
         if (output.fallback && Object.keys(initialHeaders || {}).length === 0) {
