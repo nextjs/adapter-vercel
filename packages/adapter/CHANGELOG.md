@@ -1,5 +1,11 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.44
+
+### Patch Changes
+
+- [#183](https://github.com/nextjs/adapter-vercel/pull/183) [`9f5bd8e`](https://github.com/nextjs/adapter-vercel/commit/9f5bd8efc66b494f57f07e383c3db987a169d07d) Thanks [@janory](https://github.com/janory)! - Hard-link static files and prerender fallbacks into the output directory instead of copying them, so the output stays in the page cache for whatever reads it next
+
 ## 0.1.0-beta.43
 
 ### Patch Changes
