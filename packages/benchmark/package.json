@@ -2,6 +2,7 @@
   "name": "@next-community/adapter-benchmark",
   "private": true,
   "scripts": {
+    "test": "node --test scripts/benchmark.test.mjs",
     "generate": "node scripts/generate.mjs",
     "build": "next build",
     "benchmark": "node scripts/generate.mjs && next build"
