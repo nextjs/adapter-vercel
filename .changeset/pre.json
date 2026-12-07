@@ -6,6 +6,7 @@
   },
   "changesets": [
     "0000-fix-duplicate-fetch-spans",
+    "adapter-api-guidance",
     "base-path-unmatched-fallback",
     "bold-moose-see",
     "bold-oranges-grab",
@@ -28,6 +29,7 @@
     "go-container-packager-v2",
     "go-route-handler-poc",
     "gold-stamps-run",
+    "hard-link-build-outputs",
     "html-limited-bot-pattern-limit",
     "html-limited-bot-prerenders",
     "khaki-zebras-poke",
