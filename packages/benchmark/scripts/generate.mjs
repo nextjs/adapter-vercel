@@ -2,14 +2,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Next.js emits a function and an RSC variant for each page/route handler.
+// Next.js emits a function and an RSC variant for each App Router page/route.
 const pages = Number(process.env.BENCHMARK_PAGES ?? 1149);
+const isrPages = Number(process.env.BENCHMARK_ISR_PAGES ?? 1149);
 const routes = Number(process.env.BENCHMARK_ROUTES ?? 37);
 const edgeRoutes = Number(process.env.BENCHMARK_EDGE_ROUTES ?? 2377);
 // Extra files traced into every function; the reference workload traces ~400.
 const tracedFiles = Number(process.env.BENCHMARK_TRACED_FILES ?? 280);
 for (const [name, count] of Object.entries({
   BENCHMARK_PAGES: pages,
+  BENCHMARK_ISR_PAGES: isrPages,
   BENCHMARK_ROUTES: routes,
   BENCHMARK_EDGE_ROUTES: edgeRoutes,
   BENCHMARK_TRACED_FILES: tracedFiles,
@@ -25,9 +27,13 @@ const generatedDir = fileURLToPath(
 const edgeDir = fileURLToPath(
   new URL('../pages/api/generated/', import.meta.url)
 );
+const isrDir = fileURLToPath(
+  new URL('../pages/isr/generated/', import.meta.url)
+);
 const tracedDir = fileURLToPath(new URL('../traced/', import.meta.url));
 await fs.rm(generatedDir, { recursive: true, force: true });
 await fs.rm(edgeDir, { recursive: true, force: true });
+await fs.rm(isrDir, { recursive: true, force: true });
 await fs.rm(tracedDir, { recursive: true, force: true });
 
 // Page depth below `items/` follows the reference app: ~10% one level, ~46%
@@ -77,6 +83,28 @@ for (let index = 0; index < edgeRoutes; index++) {
   );
 }
 
+// Pages Router ISR emits real file-backed HTML/data fallbacks without the
+// postponed state intentionally used by the existing App Router workload.
+if (isrPages > 0) {
+  await fs.mkdir(isrDir, { recursive: true });
+  await fs.writeFile(
+    path.join(isrDir, '[id].jsx'),
+    `export async function getStaticPaths() {
+  return {
+    paths: Array.from({ length: ${isrPages} }, (_, index) => ({ params: { id: 'page-' + String(index).padStart(5, '0') } })),
+    fallback: 'blocking',
+  };
+}
+export async function getStaticProps({ params }) {
+  return { props: { id: params.id }, revalidate: 60 };
+}
+export default function ISRPage({ id }) {
+  return <main><h1>ISR {id}</h1><p>File-backed fallback without postponed state.</p></main>;
+}
+`
+  );
+}
+
 for (let index = 0; index < tracedFiles; index++) {
   const dir = path.join(
     tracedDir,
@@ -90,5 +118,5 @@ for (let index = 0; index < tracedFiles; index++) {
 }
 
 console.log(
-  `Generated ${pages} pages, ${routes} route handlers, ${edgeRoutes} edge route handlers and ${tracedFiles} traced files`
+  `Generated ${pages} PPR pages, ${isrPages} ISR pages, ${routes} route handlers, ${edgeRoutes} edge route handlers and ${tracedFiles} traced files`
 );
