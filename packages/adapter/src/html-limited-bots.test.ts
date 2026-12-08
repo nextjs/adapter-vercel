@@ -25,17 +25,17 @@ const cases = [
   },
   {
     name: 'a pattern at the byte limit',
-    pattern: 'x'.repeat(4096),
+    pattern: 'x'.repeat(5120),
     cacheComponents: true,
   },
   {
     name: 'an oversized ASCII pattern',
-    pattern: 'x'.repeat(4097),
+    pattern: 'x'.repeat(5121),
     cacheComponents: true,
   },
   {
     name: 'an oversized UTF-8 pattern',
-    pattern: `${'é'.repeat(2048)}x`,
+    pattern: `${'é'.repeat(2560)}x`,
     cacheComponents: true,
   },
   {
@@ -45,7 +45,7 @@ const cases = [
   },
   {
     name: 'an oversized pattern without Cache Components',
-    pattern: 'x'.repeat(4097),
+    pattern: 'x'.repeat(5121),
     cacheComponents: false,
   },
 ];
@@ -198,7 +198,7 @@ describe.each([
         const resolvedPattern = pattern ?? HTML_LIMITED_BOT_UA_RE_STRING;
         expect(context.config.htmlLimitedBots).toBe(resolvedPattern);
         const patternBytes = Buffer.byteLength(resolvedPattern, 'utf8');
-        const botPolicySupported = cacheComponents && patternBytes <= 4096;
+        const botPolicySupported = cacheComponents && patternBytes <= 5120;
         const warningPrefix = 'The `htmlLimitedBots` regex in next.config.js';
         const warnings = stderr
           .split('\n')
@@ -208,7 +208,7 @@ describe.each([
             ? [
                 expect.stringMatching(
                   new RegExp(
-                    `${patternBytes} UTF-8 bytes which exceeds the maximum of 4096 bytes`
+                    `${patternBytes} UTF-8 bytes which exceeds the maximum of 5120 bytes`
                   )
                 ),
               ]

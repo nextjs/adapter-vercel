@@ -29,7 +29,7 @@ import { defaultTracingWasInjected, injectDefaultTracing } from './tracing';
 import type { VercelConfig } from './types';
 import { escapeStringRegexp, getImagesConfig } from './utils';
 
-const MAX_HTML_LIMITED_BOTS_REGEX_BYTES = 4096;
+const MAX_HTML_LIMITED_BOTS_REGEX_BYTES = 5120;
 
 function shouldEmitAfterCacheBypass(
   config: NextConfigComplete,
