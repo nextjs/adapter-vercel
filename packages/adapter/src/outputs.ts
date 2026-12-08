@@ -74,6 +74,31 @@ const linkOrCopy = async (src: string, dest: string) => {
   }
 };
 
+const linksInFlight = new Map<string, Promise<void>>();
+
+/**
+ * Links a file into the output, once per destination at a time.
+ *
+ * Next.js can list the same destination more than once, and those entries are
+ * handled at the same time. Two links racing for one destination fail, because
+ * the second one finds the first one's file. So a repeat waits for the link
+ * that is already under way instead of starting its own.
+ */
+const linkOnce = async (src: string, dest: string) => {
+  const inFlight = linksInFlight.get(dest);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const link = linkOrCopy(src, dest);
+  linksInFlight.set(dest, link);
+  try {
+    await link;
+  } finally {
+    linksInFlight.delete(dest);
+  }
+};
+
 const writeLock = new Map<string, Promise<void>>();
 
 const writeIfNotExists = async (filePath: string, content: string) => {
@@ -212,7 +237,7 @@ export async function handleStaticOutputs(
       const destDirectory = path.dirname(destination);
 
       await fs.mkdir(destDirectory, { recursive: true });
-      await linkOrCopy(output.filePath, destination);
+      await linkOnce(output.filePath, destination);
 
       fsSema.release();
     })
@@ -898,7 +923,7 @@ export async function handlePrerenderOutputs(
           // if postponed state is not present we write the fallback file above
           !output.fallback.postponedState
         ) {
-          await linkOrCopy(output.fallback.filePath, prerenderFallbackPath);
+          await linkOnce(output.fallback.filePath, prerenderFallbackPath);
         }
 
         if (output.fallback && Object.keys(initialHeaders || {}).length === 0) {

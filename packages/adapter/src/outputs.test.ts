@@ -227,44 +227,181 @@ const HTML_CONTENT_TYPE = 'text/html; charset=utf-8';
 const POSTPONED_STATE =
   '46[["slug",["%%drp%%","d"]]][1,{"nav":"Doppelgänger"}]null';
 
+const cannotLink = (code: string) =>
+  Object.assign(new Error(`link failed with ${code}`), { code });
+
+async function isSameFile(a: string, b: string) {
+  return (await fs.stat(a)).ino === (await fs.stat(b)).ino;
+}
+
 describe('handleStaticOutputs', () => {
   let projectDir: string;
+  let vercelOutputDir: string;
 
   beforeEach(async () => {
     projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-static-'));
+    vercelOutputDir = path.join(projectDir, '.next/output');
+    // A build always has files here, and the handler adds one of its own.
+    await fs.mkdir(path.join(vercelOutputDir, 'static/_next/static'), {
+      recursive: true,
+    });
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await fs.rm(projectDir, { recursive: true, force: true });
   });
 
-  it('puts a static file into the output as the file the build wrote', async () => {
-    const filePath = path.join(projectDir, '.next/static/chunks/main.js');
+  async function writeBuildFile(name: string, content: string) {
+    const filePath = path.join(projectDir, '.next', name);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, 'console.log("main")');
-    const vercelOutputDir = path.join(projectDir, '.next/output');
+    await fs.writeFile(filePath, content);
+    return filePath;
+  }
 
-    await handleStaticOutputs(
-      [
-        {
-          id: 'static-1',
-          type: AdapterOutputType.STATIC_FILE,
-          pathname: '/_next/static/chunks/main.js',
-          filePath,
-        },
-      ],
-      {
-        config: {},
-        vercelConfig: { version: 3, overrides: {} },
-        vercelOutputDir,
-      }
-    );
+  function staticFile(
+    pathname: string,
+    filePath: string
+  ): AdapterOutput['STATIC_FILE'] {
+    return {
+      id: pathname,
+      type: AdapterOutputType.STATIC_FILE,
+      pathname,
+      filePath,
+    };
+  }
 
-    const outputPath = path.join(
+  async function handle(outputs: Array<AdapterOutput['STATIC_FILE']>) {
+    await handleStaticOutputs(outputs, {
+      config: {},
+      vercelConfig: { version: 3, overrides: {} },
       vercelOutputDir,
-      'static/_next/static/chunks/main.js'
+    });
+  }
+
+  const inOutput = (name: string) => path.join(vercelOutputDir, 'static', name);
+
+  it('puts a static file into the output as the file the build wrote', async () => {
+    const filePath = await writeBuildFile(
+      'static/chunks/main.js',
+      'console.log("main")'
     );
-    expect((await fs.stat(outputPath)).ino).toBe((await fs.stat(filePath)).ino);
+
+    await handle([staticFile('/_next/static/chunks/main.js', filePath)]);
+
+    expect(
+      await isSameFile(inOutput('_next/static/chunks/main.js'), filePath)
+    ).toBe(true);
+  });
+
+  // Next.js 16.2 lists the default locale's error pages twice for an app with
+  // i18n, and the entries are handled at the same time.
+  it.each([2, 3])(
+    'accepts the same file for the same destination %i times',
+    async (times) => {
+      const filePath = await writeBuildFile(
+        'server/pages/en/404.html',
+        '<html>404</html>'
+      );
+
+      await handle(
+        Array.from({ length: times }, () => staticFile('/en/404', filePath))
+      );
+
+      expect(await isSameFile(inOutput('en/404.html'), filePath)).toBe(true);
+    }
+  );
+
+  it('accepts the same destination twice when files cannot be linked', async () => {
+    vi.spyOn(fs, 'link').mockRejectedValue(cannotLink('EPERM'));
+    const filePath = await writeBuildFile(
+      'server/pages/en/404.html',
+      '<html>404</html>'
+    );
+
+    await handle([
+      staticFile('/en/404', filePath),
+      staticFile('/en/404', filePath),
+    ]);
+
+    expect(await fs.readFile(inOutput('en/404.html'), 'utf8')).toBe(
+      '<html>404</html>'
+    );
+  });
+
+  // An app that uses both routers gets one placeholder file for the data route
+  // of every static page.
+  it('gives one file to several destinations', async () => {
+    const filePath = await writeBuildFile('server/rsc-fallback.json', '{}');
+
+    await handle([
+      staticFile('/about.rsc', filePath),
+      staticFile('/contact.rsc', filePath),
+    ]);
+
+    expect(await isSameFile(inOutput('about.rsc'), filePath)).toBe(true);
+    expect(await isSameFile(inOutput('contact.rsc'), filePath)).toBe(true);
+  });
+
+  it('replaces a file that is already at the destination', async () => {
+    const filePath = await writeBuildFile('static/chunks/main.js', 'new');
+    const destination = inOutput('_next/static/chunks/main.js');
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.writeFile(destination, 'old');
+
+    await handle([staticFile('/_next/static/chunks/main.js', filePath)]);
+
+    expect(await isSameFile(destination, filePath)).toBe(true);
+  });
+
+  // The public folder is copied first, so a folder from it can be where a file
+  // has to go. So can one left by an earlier build when `cleanDistDir` is off.
+  it('replaces a directory that is already at the destination', async () => {
+    const filePath = await writeBuildFile('server/app/feed.body', 'feed');
+    await fs.mkdir(inOutput('feed'), { recursive: true });
+    await fs.writeFile(path.join(inOutput('feed'), 'old.txt'), 'old');
+
+    await handle([staticFile('/feed', filePath)]);
+
+    expect(await isSameFile(inOutput('feed'), filePath)).toBe(true);
+  });
+
+  it('copies a file that cannot be linked', async () => {
+    vi.spyOn(fs, 'link').mockRejectedValueOnce(cannotLink('EXDEV'));
+    const filePath = await writeBuildFile('static/chunks/main.js', 'main');
+    const destination = inOutput('_next/static/chunks/main.js');
+
+    await handle([staticFile('/_next/static/chunks/main.js', filePath)]);
+
+    expect(await fs.readFile(destination, 'utf8')).toBe('main');
+    expect(await isSameFile(destination, filePath)).toBe(false);
+  });
+
+  // A link is only shared while it is under way. Once it is done nothing is
+  // remembered, so a later build in the same process links its own files.
+  it('links the new file when the same destination comes again later', async () => {
+    const first = await writeBuildFile('server/pages/en/404.html', 'first');
+    await handle([staticFile('/en/404', first)]);
+    await fs.rm(first);
+    const second = await writeBuildFile('server/pages/en/404.html', 'second');
+
+    await handle([staticFile('/en/404', second)]);
+
+    expect(await isSameFile(inOutput('en/404.html'), second)).toBe(true);
+    expect(await fs.readFile(inOutput('en/404.html'), 'utf8')).toBe('second');
+  });
+
+  it('fails when a file is missing, and links that destination afterwards', async () => {
+    const filePath = path.join(projectDir, '.next/server/pages/en/404.html');
+
+    await expect(
+      handle([staticFile('/en/404', filePath), staticFile('/en/404', filePath)])
+    ).rejects.toThrow();
+
+    await writeBuildFile('server/pages/en/404.html', '<html>404</html>');
+    await handle([staticFile('/en/404', filePath)]);
+
+    expect(await isSameFile(inOutput('en/404.html'), filePath)).toBe(true);
   });
 });
 
@@ -426,47 +563,72 @@ describe('handlePrerenderOutputs', () => {
       vi.restoreAllMocks();
     });
 
-    async function writeFallback() {
-      await handlePrerenderOutputs(
-        [
-          makePrerenderOutput({
-            filePath,
-            initialHeaders: { 'content-type': HTML_CONTENT_TYPE },
-          }),
-        ],
-        {
-          config: {},
-          vercelOutputDir,
-          nodeOutputsParentMap,
-          rscContentType: RSC_CONTENT_TYPE,
-          varyHeader: 'rsc',
-        }
-      );
+    const blog = () =>
+      makePrerenderOutput({
+        filePath,
+        initialHeaders: { 'content-type': HTML_CONTENT_TYPE },
+      });
+
+    async function writeFallbacks(
+      outputs: Array<AdapterOutput['PRERENDER']>,
+      parents = nodeOutputsParentMap
+    ) {
+      await handlePrerenderOutputs(outputs, {
+        config: {},
+        vercelOutputDir,
+        nodeOutputsParentMap: parents,
+        rscContentType: RSC_CONTENT_TYPE,
+        varyHeader: 'rsc',
+      });
     }
 
     // A copy can be a block-sharing clone with nothing in the page cache, so
     // the fallback has to be the same file as the one the build wrote.
     it('is the file the build wrote, under a second name', async () => {
-      await writeFallback();
+      await writeFallbacks([blog()]);
 
-      expect((await fs.stat(fallbackPath)).ino).toBe(
-        (await fs.stat(filePath)).ino
-      );
+      expect(await isSameFile(fallbackPath, filePath)).toBe(true);
     });
 
     it('is a copy when the file cannot be linked', async () => {
-      vi.spyOn(fs, 'link').mockRejectedValueOnce(
-        Object.assign(new Error('cross-device link not permitted'), {
-          code: 'EXDEV',
-        })
-      );
+      vi.spyOn(fs, 'link').mockRejectedValueOnce(cannotLink('EXDEV'));
 
-      await writeFallback();
+      await writeFallbacks([blog()]);
 
       expect(await fs.readFile(fallbackPath, 'utf8')).toBe(html);
-      expect((await fs.stat(fallbackPath)).ino).not.toBe(
-        (await fs.stat(filePath)).ino
-      );
+      expect(await isSameFile(fallbackPath, filePath)).toBe(false);
+    });
+
+    it.each([2, 3])('accepts the same page %i times', async (times) => {
+      await writeFallbacks(Array.from({ length: times }, blog));
+
+      expect(await isSameFile(fallbackPath, filePath)).toBe(true);
+    });
+
+    // Every page that returns `notFound: true` falls back to the one 404 page.
+    it('gives one file to the fallbacks of several pages', async () => {
+      const docs: AdapterOutput['PRERENDER'] = {
+        ...blog(),
+        id: 'prerender-2',
+        pathname: '/docs',
+        route: '/docs',
+        parentOutputId: 'parent-2',
+      };
+      const parents = new Map(nodeOutputsParentMap).set('parent-2', {
+        ...parentOutput,
+        id: 'parent-2',
+        pathname: '/docs',
+      });
+
+      await writeFallbacks([blog(), docs], parents);
+
+      expect(await isSameFile(fallbackPath, filePath)).toBe(true);
+      expect(
+        await isSameFile(
+          path.join(vercelOutputDir, 'functions/docs.prerender-fallback.html'),
+          filePath
+        )
+      ).toBe(true);
     });
   });
 
