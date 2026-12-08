@@ -1,5 +1,11 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.45
+
+### Patch Changes
+
+- [#186](https://github.com/nextjs/adapter-vercel/pull/186) [`5cb6d26`](https://github.com/nextjs/adapter-vercel/commit/5cb6d2640053eafba6c3765f1618e01a4e1c746e) Thanks [@janory](https://github.com/janory)! - Fix builds that failed with "Source and destination must not be the same" when Next.js lists the same output more than once, as it does for the default locale's error pages of an app with i18n
+
 ## 0.1.0-beta.44
 
 ### Patch Changes
