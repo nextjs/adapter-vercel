@@ -1,7 +1,9 @@
 /** @type {import('next').NextConfig} */
 const config = {
   cacheComponents: true,
-  adapterPath: require.resolve('@next-community/adapter-vercel'),
+  adapterPath:
+    process.env.BENCHMARK_ADAPTER_PATH ||
+    require.resolve('@next-community/adapter-vercel'),
   outputFileTracingIncludes: {
     '/**': ['./traced/**/*'],
   },
