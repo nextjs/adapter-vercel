@@ -1,5 +1,13 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.46
+
+### Patch Changes
+
+- [#134](https://github.com/nextjs/adapter-vercel/pull/134) [`0525251`](https://github.com/nextjs/adapter-vercel/commit/052525138fe48a72361d62f192b5101804719bac) Thanks [@andrewimm](https://github.com/andrewimm)! - Reduce filesystem calls when writing static, prerender, and function outputs
+
+- [#188](https://github.com/nextjs/adapter-vercel/pull/188) [`da6bb6a`](https://github.com/nextjs/adapter-vercel/commit/da6bb6a42f887b80a9f7e2a41fb0dead7be67828) Thanks [@styfle](https://github.com/styfle)! - Allow `htmlLimitedBots` regexes up to 5,120 UTF-8 bytes in `afterCacheBypass`.
+
 ## 0.1.0-beta.45
 
 ### Patch Changes
