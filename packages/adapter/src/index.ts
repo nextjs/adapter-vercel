@@ -60,6 +60,7 @@ const myAdapter: NextAdapter = {
         warnOnByteLimitExceeded: true,
       }),
       supportsPrerenderMethodBypass: true,
+      minimalModeOnly: true,
     };
   },
   async modifyConfig(config, ctx) {
