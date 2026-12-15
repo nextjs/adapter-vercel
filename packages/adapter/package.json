@@ -1,6 +1,6 @@
 {
   "name": "@next-community/adapter-vercel",
-  "version": "0.1.0-beta.46",
+  "version": "0.1.0-beta.47",
   "repository": {
     "url": "https://github.com/nextjs/adapter-vercel"
   },

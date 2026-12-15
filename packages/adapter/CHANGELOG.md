@@ -1,5 +1,13 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.47
+
+### Patch Changes
+
+- [#189](https://github.com/nextjs/adapter-vercel/pull/189) [`e2d2b13`](https://github.com/nextjs/adapter-vercel/commit/e2d2b132f4915b56e0b80d1c2316d4a6d6ce39ec) Thanks [@mischnic](https://github.com/mischnic)! - Enable the minimalModeOnly capability
+
+- [#192](https://github.com/nextjs/adapter-vercel/pull/192) [`7926e92`](https://github.com/nextjs/adapter-vercel/commit/7926e92913beb532cbf75c7118317a4f02ef6c62) Thanks [@mischnic](https://github.com/mischnic)! - chore: typecheck PrerenderConfig
+
 ## 0.1.0-beta.46
 
 ### Patch Changes
