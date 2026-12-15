@@ -1,5 +1,11 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.48
+
+### Patch Changes
+
+- [#196](https://github.com/nextjs/adapter-vercel/pull/196) [`d2e6839`](https://github.com/nextjs/adapter-vercel/commit/d2e68392dce710e6916af62d4507aa21034ef9a9) Thanks [@jamiboym](https://github.com/jamiboym)! - Remove unused `/index.action` route normalization
+
 ## 0.1.0-beta.47
 
 ### Patch Changes
