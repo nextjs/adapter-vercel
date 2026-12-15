@@ -135,7 +135,7 @@ type Regions = string | string[];
 
 type PrerenderConfig = Omit<
   ConstructorParameters<typeof Prerender>[0],
-  'fallback' | 'initialHeaders'
+  'fallback' | 'initialHeaders' | 'initialMetadata'
 > & {
   fallback: string | null;
   initialHeaders?: Record<string, string | string[]>;
@@ -392,7 +392,7 @@ function resolveNodeFunctionMaxDuration({
 }: {
   generatedConfigOpts?: LambdaOptionOverrides;
   outputConfigMaxDuration?: number;
-  vercelConfigMaxDuration?: number;
+  vercelConfigMaxDuration?: LambdaOptionOverrides['maxDuration'];
 }) {
   return (
     generatedConfigOpts?.maxDuration ??
