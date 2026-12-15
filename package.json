@@ -1,35 +1,39 @@
 {
   "name": "adapter-vercel",
-  "private": true,
   "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
   "scripts": {
     "benchmark": "turbo -F @next-community/adapter-benchmark benchmark",
     "build": "turbo -F @next-community/adapter-vercel build",
     "test": "turbo test",
-    "format": "biome format --write && biome check --fix",
+    "format": "oxfmt --write '**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,jsonc}'",
     "prepare": "husky",
-    "typecheck": "biome check",
+    "typecheck": "pnpm --filter @next-community/adapter-vercel typecheck",
     "clean": "turbo clean",
-    "changeset": "changeset"
+    "changeset": "changeset",
+    "format:check": "oxfmt --check '**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,jsonc}'",
+    "lint": "oxlint"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.1.1",
     "@changesets/changelog-github": "0.5.2",
     "@changesets/cli": "2.29.8",
     "husky": "^9.1.7",
     "lint-staged": "^16.1.0",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
     "turbo": "^2.5.4",
     "typescript": "^5.8.3"
   },
   "lint-staged": {
-    "*.{js,ts,jsx,tsx,json,jsonc}": [
-      "biome format --write",
-      "biome check --fix"
-    ]
+    "*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}": [
+      "oxlint --fix",
+      "oxfmt --write"
+    ],
+    "*.{json,jsonc}": "oxfmt --write"
   },
-  "license": "MIT",
   "engines": {
-    "node": ">=18.0.0"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "packageManager": "pnpm@10.5.2"
 }
