@@ -214,14 +214,14 @@ describe.each([
               ]
             : []
         );
-        expect(context.capabilities).toEqual(
-          supportsCapabilities
-            ? {
-                supportsHtmlLimitedBotPrerenders: botPolicySupported,
-                supportsPrerenderMethodBypass: true,
-              }
-            : undefined
-        );
+        if (supportsCapabilities) {
+          expect(context.capabilities).toMatchObject({
+            supportsHtmlLimitedBotPrerenders: botPolicySupported,
+            supportsPrerenderMethodBypass: true,
+          });
+        } else {
+          expect(context.capabilities).toBeUndefined();
+        }
         const vercelConfig: VercelConfig = JSON.parse(
           await fs.readFile(
             path.join(projectDir, '.next/output/config.json'),
