@@ -334,7 +334,7 @@ export const getHandlerSource = (ctx: {
                       req: IncomingMessage,
                       res: ServerResponse,
                       ctx: {
-                        // biome-ignore lint/suspicious/noExplicitAny: this really is any
+                        // oxlint-disable-next-line typescript/no-explicit-any -- The runtime accepts any promise value.
                         waitUntil?: (prom: Promise<any>) => void;
                       }
                     ) => Promise<void>;

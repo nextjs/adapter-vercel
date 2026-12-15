@@ -16,10 +16,10 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install
-      - name: Check formatting and lint
-        run: pnpm run format
-      - name: Verify no changes
-        run: git diff --exit-code
+      - name: Check formatting
+        run: pnpm run format:check
+      - name: Run lint
+        run: pnpm run lint
       - name: Run typecheck
         run: pnpm run typecheck
 
