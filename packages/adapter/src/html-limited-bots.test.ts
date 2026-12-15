@@ -1,7 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { build as bundle } from 'esbuild';
@@ -11,6 +10,7 @@ import type { VercelConfig } from './types';
 
 type BuildContext = Parameters<NonNullable<NextAdapter['onBuildComplete']>>[0];
 type Capabilities = ReturnType<NonNullable<NextAdapter['getCapabilities']>>;
+const workspaceRoot = path.resolve(__dirname, '../../..');
 const execFileAsync = promisify(execFile);
 const cases = [
   {
@@ -81,7 +81,7 @@ describe.each([
       'preserves compatible output for $name',
       async ({ pattern, cacheComponents }) => {
         const projectDir = await fs.mkdtemp(
-          path.join(os.tmpdir(), 'adapter-html-bots-')
+          path.join(workspaceRoot, '.adapter-html-bots-')
         );
         directories.push(projectDir);
         await fs.cp(
@@ -155,6 +155,7 @@ describe.each([
         env: { TEST_CACHE_COMPONENTS: ${JSON.stringify(String(cacheComponents))} },
         ${pattern === undefined ? '' : `htmlLimitedBots: new RegExp(${JSON.stringify(pattern)}),`}
         adapterPath: require.resolve('./record-adapter.cjs'),
+        turbopack: { root: ${JSON.stringify(workspaceRoot)} },
         experimental: { cpus: 2 },
       };
     `
@@ -170,7 +171,7 @@ describe.each([
         }
         const { stderr } = await execFileAsync(
           process.execPath,
-          [nextRequire.resolve('next/dist/bin/next'), 'build', '--webpack'],
+          [nextRequire.resolve('next/dist/bin/next'), 'build'],
           {
             cwd: projectDir,
             env: buildEnv,
