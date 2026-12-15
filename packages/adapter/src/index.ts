@@ -793,11 +793,7 @@ const myAdapter: NextAdapter = {
       ...(hasAppDir
         ? [
             {
-              src: path.posix.join(
-                '/',
-                config.basePath,
-                '/index(\\.action|\\.rsc)'
-              ),
+              src: path.posix.join('/', config.basePath, '/index\\.rsc'),
               dest: path.posix.join('/', config.basePath),
               continue: true,
             },
