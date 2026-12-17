@@ -1,5 +1,11 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.49
+
+### Patch Changes
+
+- [#162](https://github.com/nextjs/adapter-vercel/pull/162) [`c1624f0`](https://github.com/nextjs/adapter-vercel/commit/c1624f0c0a46669260ac7024d8778d7f563edcaf) Thanks [@unstubbable](https://github.com/unstubbable)! - Derive prerender `onMiss` from each output's Next.js `compute` classification
+
 ## 0.1.0-beta.48
 
 ### Patch Changes
