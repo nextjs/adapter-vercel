@@ -1,0 +1,125 @@
+name: Bump Adapter Version
+run-name: Bump adapter to ${{ inputs.adapter_version }} in vercel/vercel-internal
+
+on:
+  workflow_call:
+    inputs:
+      adapter_version:
+        description: Published @next-community/adapter-vercel version to bump to
+        required: true
+        type: string
+    secrets:
+      VERCEL_CLI_PR_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      adapter_version:
+        description: Published @next-community/adapter-vercel version to bump to
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bump-adapter:
+    name: Bump Adapter Version In vercel/vercel-internal
+    runs-on: ubuntu-latest
+    concurrency:
+      group: bump-adapter-${{ inputs.adapter_version }}
+      cancel-in-progress: false
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Bump Adapter Version In vercel/vercel-internal
+        env:
+          ADAPTER_VERSION: ${{ inputs.adapter_version }}
+          VERCEL_CLI_PR_TOKEN: ${{ secrets.VERCEL_CLI_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$ADAPTER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::adapter_version must be an exact version, for example 0.1.0-beta.48."
+            exit 1
+          fi
+
+          branch_name="nextjs/bump-adapter-$ADAPTER_VERSION"
+          commit_message="chore: bump @next-community/adapter-vercel to $ADAPTER_VERSION"
+          changeset_slug="bump-adapter-${ADAPTER_VERSION//[^a-zA-Z0-9]/-}"
+          repo_dir="$(mktemp -d)/vercel"
+
+          git clone \
+            --branch main \
+            --depth=1 \
+            "https://x-access-token:${VERCEL_CLI_PR_TOKEN}@github.com/vercel/vercel-internal.git" \
+            "$repo_dir"
+
+          git -C "$repo_dir" config user.name "Nextjs bot"
+          git -C "$repo_dir" config user.email "it+nextjs-bot@vercel.com"
+
+          if git -C "$repo_dir" ls-remote --exit-code --heads origin "$branch_name" >/dev/null 2>&1; then
+            git -C "$repo_dir" fetch origin "$branch_name"
+            git -C "$repo_dir" checkout -B "$branch_name" FETCH_HEAD
+          else
+            git -C "$repo_dir" checkout -b "$branch_name"
+          fi
+
+          PACKAGE_JSON_PATH="$repo_dir/packages/next/package.json" node <<'NODE'
+          const fs = require("node:fs");
+
+          const path = process.env.PACKAGE_JSON_PATH;
+          const version = process.env.ADAPTER_VERSION;
+          const packageJson = JSON.parse(fs.readFileSync(path, "utf8"));
+
+          if (!packageJson.devDependencies?.["@next-community/adapter-vercel"]) {
+            throw new Error(
+              "Expected @next-community/adapter-vercel in packages/next/package.json devDependencies"
+            );
+          }
+
+          packageJson.devDependencies["@next-community/adapter-vercel"] = version;
+          fs.writeFileSync(path, `${JSON.stringify(packageJson, null, 2)}\n`);
+          NODE
+
+          cat > "$repo_dir/.changeset/$changeset_slug.md" <<EOF
+          ---
+          '@vercel/next': patch
+          ---
+
+          $commit_message
+          EOF
+
+          pnpm_version=$(
+            node -p '
+              const packageManager = require(process.argv[1]).packageManager;
+              if (!packageManager) {
+                throw new Error("packageManager is missing from vercel/vercel-internal package.json");
+              }
+              if (!packageManager.startsWith("pnpm@")) {
+                throw new Error("Expected a pnpm packageManager, received " + packageManager);
+              }
+              packageManager;
+            ' "$repo_dir/package.json"
+          )
+
+          corepack enable
+          corepack prepare "$pnpm_version" --activate
+          (
+            cd "$repo_dir"
+            CI=1 pnpm install --no-frozen-lockfile
+          )
+
+          if git -C "$repo_dir" diff --quiet -- .changeset "packages/next/package.json" pnpm-lock.yaml; then
+            echo "vercel/vercel-internal already contains the adapter bump for $ADAPTER_VERSION"
+            exit 0
+          fi
+
+          git -C "$repo_dir" add .changeset/"$changeset_slug.md" packages/next/package.json pnpm-lock.yaml
+          git -C "$repo_dir" commit \
+            --author="Nextjs bot <it+nextjs-bot@vercel.com>" \
+            -m "$commit_message"
+          git -C "$repo_dir" push --set-upstream origin "$branch_name"

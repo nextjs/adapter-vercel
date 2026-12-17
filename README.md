@@ -20,3 +20,19 @@ const nextConfig: NextConfig = {
 
 export default nextConfig
 ```
+
+## Release automation
+
+After publishing the adapter, the Release workflow calls the shared Bump Adapter
+Version workflow to push a dependency bump branch in `vercel/vercel-internal`.
+
+To retry a bump or bump to another already-published version, run Bump Adapter
+Version from the GitHub Actions tab and enter `adapter_version`, or use the CLI:
+
+```sh
+gh workflow run bump_adapter_version.yml --repo nextjs/adapter-vercel -f adapter_version=0.1.0-beta.48
+```
+
+Both entry points use the same bump job and the `VERCEL_CLI_PR_TOKEN` repository
+secret. Manual runs do not publish a package. The workflow must be merged into
+`main` before manual dispatch is available.
