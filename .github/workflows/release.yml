@@ -70,7 +70,7 @@ jobs:
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Bump Adapter Version In vercel/vercel
+      - name: Bump Adapter Version In vercel/vercel-internal
         if: steps.changesets.outputs.published == 'true'
         env:
           ADAPTER_VERSION: ${{ steps.adapter-version.outputs.version }}
@@ -86,7 +86,7 @@ jobs:
           git clone \
             --branch main \
             --depth=1 \
-            "https://x-access-token:${VERCEL_CLI_PR_TOKEN}@github.com/vercel/vercel.git" \
+            "https://x-access-token:${VERCEL_CLI_PR_TOKEN}@github.com/vercel/vercel-internal.git" \
             "$repo_dir"
 
           git -C "$repo_dir" config user.name "Nextjs bot"
@@ -128,7 +128,7 @@ jobs:
             node -p '
               const packageManager = require(process.argv[1]).packageManager;
               if (!packageManager) {
-                throw new Error("packageManager is missing from vercel/vercel package.json");
+                throw new Error("packageManager is missing from vercel/vercel-internal package.json");
               }
               if (!packageManager.startsWith("pnpm@")) {
                 throw new Error(`Expected a pnpm packageManager, received ${packageManager}`);
@@ -145,7 +145,7 @@ jobs:
           )
 
           if git -C "$repo_dir" diff --quiet -- .changeset "packages/next/package.json" pnpm-lock.yaml; then
-            echo "vercel/vercel already contains the adapter bump for $ADAPTER_VERSION"
+            echo "vercel/vercel-internal already contains the adapter bump for $ADAPTER_VERSION"
             exit 0
           fi
 
