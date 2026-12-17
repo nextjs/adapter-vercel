@@ -53,6 +53,7 @@
     "postponed-state-byte-length",
     "prerender-bypass-opt-in",
     "prerender-initial-metadata",
+    "prerender-on-miss-compute",
     "puny-candles-bet",
     "quick-files-copy",
     "quiet-buttons-knock",
