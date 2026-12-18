@@ -188,6 +188,32 @@ describe('node handler route captures', () => {
     expect(invocation.url).toBe('/latest?nxtPlocale=en&nxtPfilterSlugs=books');
   });
 
+  it('recovers params for a concrete prerender served by its source route', async () => {
+    const invoke = await setupOptionalCatchallRoute();
+    const invocation = await invoke({
+      url: '/en/books',
+      matchedPath: '/en/books',
+      functionRoute: '/[locale]/[[...filterSlugs]]',
+    });
+
+    expect(invocation.url).toBe(
+      '/en/books?nxtPlocale=en&nxtPfilterSlugs=books'
+    );
+  });
+
+  it('falls back to the matched pathname when the function route is unknown', async () => {
+    const invoke = await setupOptionalCatchallRoute();
+    const invocation = await invoke({
+      url: '/en/books',
+      matchedPath: '/en/books',
+      functionRoute: '/en/books',
+    });
+
+    expect(invocation.url).toBe(
+      '/en/books?nxtPlocale=en&nxtPfilterSlugs=books'
+    );
+  });
+
   it('recovers concrete parent params without synthesizing an omitted optional catch-all', async () => {
     const invoke = await setupOptionalCatchallRoute();
 
@@ -458,7 +484,10 @@ describe('node handler basePath without x-matched-path', () => {
 
   // Each app entry maps a route (as Next.js reports it, without basePath) to
   // its entry file under `.next/server/app`, e.g. `/foo` -> `/foo/route`.
-  async function setupApp(entries: Record<string, string>) {
+  async function setupApp(
+    entries: Record<string, string>,
+    { locales }: { locales?: string[] } = {}
+  ) {
     const projectDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'adapter-node-handler-base-path-')
     );
@@ -493,6 +522,9 @@ describe('node handler basePath without x-matched-path', () => {
           routeKeys: {},
         })),
         dynamicRoutes: [],
+        ...(locales && {
+          i18n: { locales, defaultLocale: locales[0] },
+        }),
       })
     );
     await fs.writeFile(
@@ -594,6 +626,31 @@ describe('node handler basePath without x-matched-path', () => {
     });
 
     expect(invocation.entry).toBe('/page');
+  });
+
+  it('resolves a localized function route to its unlocalized page', async () => {
+    const invoke = await setupApp(
+      { '/about': '/about/page', '/other': '/other/page' },
+      { locales: ['en', 'de'] }
+    );
+    const invocation = await invoke({
+      url: `${basePath}/de/other`,
+      matchedPath: '/de/other',
+      functionRoute: `${basePath}/de/about`,
+    });
+
+    expect(invocation.entry).toBe('/about/page');
+  });
+
+  it('falls back to the matched pathname when the function route is unknown', async () => {
+    const invoke = await setupApp({ '/': '/page', '/other': '/other/page' });
+    const invocation = await invoke({
+      url: `${basePath}/other`,
+      matchedPath: '/other',
+      functionRoute: `${basePath}/missing`,
+    });
+
+    expect(invocation.entry).toBe('/other/page');
   });
 
   it('only strips the basePath at a segment boundary', async () => {

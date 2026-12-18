@@ -221,14 +221,12 @@ export const getHandlerSource = (ctx: {
           function matchUrlToPage(
             urlPathname: string,
             functionRoute: string | string[] | undefined
-          ):
-            | {
-                matchedPathname: string;
-                locale?: string;
-                matches?: RegExpMatchArray | null;
-                matchedRoute?: MatchedRoute;
-              }
-            | undefined {
+          ): {
+            matchedPathname: string;
+            locale?: string;
+            matches?: RegExpMatchArray | null;
+            matchedRoute?: MatchedRoute;
+          } {
             // normalize first
             urlPathname = stripPayloadSuffix(urlPathname);
             const normalizeResult = normalizeLocalePath(
@@ -240,20 +238,22 @@ export const getHandlerSource = (ctx: {
 
             const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
 
-            if (functionRoute !== undefined) {
+            if (
+              typeof functionRoute === 'string' &&
+              functionRoute.startsWith('/')
+            ) {
               // The proxy has already selected an eligible function. Use the
               // URL only to recover params for that route.
-              if (
-                typeof functionRoute !== 'string' ||
-                !functionRoute.startsWith('/')
-              )
-                return;
               const artifactPath = stripBasePath(functionRoute);
-              const normalizedRoute = stripPayloadSuffix(artifactPath);
+              let normalizedRoute = stripPayloadSuffix(artifactPath);
+              if (normalizedRoute === '/index') normalizedRoute = '/';
               for (const page of [
                 functionRoute,
                 artifactPath,
-                normalizedRoute === '/index' ? '/' : normalizedRoute,
+                normalizedRoute,
+                // A localized output (e.g. /en/about) is served by the
+                // unlocalized page.
+                normalizeLocalePath(normalizedRoute, i18n?.locales).pathname,
               ]) {
                 const route = combinedRoutes.find(
                   (route) => route.page === page
@@ -278,7 +278,8 @@ export const getHandlerSource = (ctx: {
                   };
                 }
               }
-              return;
+              // An unrecognized route must not take the page down: fall back
+              // to resolving the matched pathname, as when the header is absent.
             }
 
             // attempt matching literal page first
@@ -292,7 +293,8 @@ export const getHandlerSource = (ctx: {
               }
             }
 
-            // Direct invocations can bypass the proxy and have no route header.
+            // Direct invocations can bypass the proxy and have no route header;
+            // an unresolvable route header also lands here.
             for (const route of combinedRoutes) {
               const matches = urlPathname.match(route.namedRegex);
               if (
@@ -476,21 +478,15 @@ export const getHandlerSource = (ctx: {
                 // below must not see.
                 urlPathname = stripBasePath(urlPathname);
               }
-              const match = matchUrlToPage(
-                urlPathname,
-                req.headers['x-matched-function-route']
-              );
-              if (!match) {
-                res.statusCode = 404;
-                res.end('This page could not be found');
-                return;
-              }
               const {
                 matchedPathname: page,
                 locale,
                 matches,
                 matchedRoute,
-              } = match;
+              } = matchUrlToPage(
+                urlPathname,
+                req.headers['x-matched-function-route']
+              );
               const isAppDir = page.match(/\/(page|route)$/);
               let addedMatchesToUrl = false;
 
