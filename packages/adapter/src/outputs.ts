@@ -1184,7 +1184,17 @@ export async function usesSrcDirectory(workPath: string): Promise<boolean> {
 }
 
 function isDirectory(path: string) {
-  return fse.lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  try {
+    return (
+      fse.lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false
+    );
+  } catch (error) {
+    // Generated metadata routes can have a file as a parent (favicon.ico/route).
+    if (error instanceof Error && 'code' in error && error.code === 'ENOTDIR') {
+      return false;
+    }
+    throw error;
+  }
 }
 
 export async function getSourceFilePathFromPage({
