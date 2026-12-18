@@ -3,9 +3,10 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { getLambdaOptionsFromFunction } from '@vercel/build-utils';
 import minimatch from 'minimatch';
-import type { AdapterOutput } from 'next';
-import { prepareGoFunctions } from '../src/go/hosted-go';
+import type { AdapterOutput, NextConfig } from 'next';
+import { prepareGoFunctions, withGoPackager } from '../src/go/hosted-go';
 import { encodeFunctionPattern } from '../src/go/native-function-patterns';
+import type { VercelConfig } from '../src/types';
 
 export type FuncOutputs = Array<
   | AdapterOutput['APP_PAGE']
@@ -27,6 +28,22 @@ const binary = fileURLToPath(
   )
 );
 
+type NativeContextOptions = {
+  config?: NextConfig;
+  projectDir?: string;
+  distDir?: string;
+  repoRoot?: string;
+  nextVersion?: string;
+  vercelOutputDir: string;
+  disableAutomaticFetchInstrumentation?: boolean;
+  rscContentType?: string;
+  varyHeader?: string;
+  nodeOutputsParentMap?: Map<string, FuncOutputs[number]>;
+  prerenderFallbackFalseMap?: Record<string, string[]>;
+  isMiddleware?: boolean;
+  vercelConfig?: VercelConfig;
+};
+
 function invoke<T>(operation: string, input: unknown): T {
   const child = spawnSync(binary, [], {
     input: JSON.stringify(input),
@@ -44,21 +61,27 @@ function invoke<T>(operation: string, input: unknown): T {
   return response.result;
 }
 
-async function context(options: Record<string, any>) {
+async function context(options: NativeContextOptions) {
   const builderConfig = JSON.parse(
     process.env.NEXT_ADAPTER_VERCEL_CONFIG || '{}'
   );
   const functionRules = await Promise.all(
     Object.entries(builderConfig.functions || {}).map(
-      async ([pattern, values]) => ({
-        pattern,
-        regexp: minimatch.makeRe(pattern)!.source,
-        ...encodeFunctionPattern(pattern),
-        options: await getLambdaOptionsFromFunction({
-          sourceFile: pattern,
-          config: { ...builderConfig, functions: { [pattern]: values } },
-        }),
-      })
+      async ([pattern, values]) => {
+        const expression = minimatch.makeRe(pattern);
+        if (!expression) {
+          throw new Error(`Invalid function pattern: ${pattern}`);
+        }
+        return {
+          pattern,
+          regexp: expression.source,
+          ...encodeFunctionPattern(pattern),
+          options: await getLambdaOptionsFromFunction({
+            sourceFile: pattern,
+            config: { ...builderConfig, functions: { [pattern]: values } },
+          }),
+        };
+      }
     )
   );
   return {
@@ -107,48 +130,69 @@ export function matchFunctionPatterns(
     values: sources,
   });
 }
+
 export async function handleGoOutputs(
   values: GoOutput[],
-  options: Record<string, any>
+  options: NativeContextOptions
 ) {
   if (!values.length) return;
-  for (const output of values) {
-    collectGoRouteOutputs(
-      output.type === 'MIDDLEWARE'
-        ? { middleware: output }
-        : { appRoutes: [output] }
+  await withGoPackager(true, async (packager) => {
+    const builderConfig = JSON.parse(
+      process.env.NEXT_ADAPTER_VERCEL_CONFIG || '{}'
     );
-  }
-  return invoke('handleGoOutputs', {
-    ...(await context(options)),
-    values,
-    goFunctions: await prepareGoFunctions(values),
+    const goFunctions = await prepareGoFunctions(packager, values, {
+      config: options.config || {},
+      projectDir: options.projectDir || options.vercelOutputDir,
+      builderConfig,
+    });
+    invoke('handleGoOutputs', {
+      ...(await context(options)),
+      values,
+      goFunctions,
+    });
   });
 }
+
 export async function handleNodeOutputs(
   values: FuncOutputs,
-  options: Record<string, any>
+  options: NativeContextOptions
 ) {
   return invoke('handleNodeOutputs', {
     ...(await context(options)),
     values,
-    middleware: !!options.isMiddleware,
+    middleware: Boolean(options.isMiddleware),
   });
 }
+
 export async function handlePrerenderOutputs(
   values: unknown[],
-  options: Record<string, any>
+  options: NativeContextOptions
 ) {
   return invoke('handlePrerenderOutputs', {
     ...(await context(options)),
     values,
   });
 }
+
+export async function handleStaticOutputs(
+  values: Array<AdapterOutput['STATIC_FILE']>,
+  options: NativeContextOptions
+) {
+  const overrides = invoke<VercelConfig['overrides']>('handleStaticOutputs', {
+    ...(await context(options)),
+    values,
+  });
+  if (options.vercelConfig && overrides) {
+    Object.assign(options.vercelConfig.overrides, overrides);
+  }
+}
+
 export async function getSourceFilePathFromPage(
   params: Record<string, unknown>
 ): Promise<string> {
   return invoke('getSourceFilePathFromPage', { params });
 }
+
 export async function usesSrcDirectory(workPath: string): Promise<boolean> {
   return invoke('usesSrcDirectory', { params: { workPath } });
 }

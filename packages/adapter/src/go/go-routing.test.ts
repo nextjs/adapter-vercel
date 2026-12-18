@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeRoutes, type RouteWithSrc } from '@vercel/routing-utils';
 import type { NextAdapter } from 'next';
+import { PHASE_PRODUCTION_BUILD } from 'next/constants';
+import loadConfig from 'next/dist/server/config';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { GoRouteOutput } from '../../test/native-operations';
 
@@ -232,13 +235,12 @@ describe('adapter-generated mixed Go and Node routing', () => {
         fs.writeFile(nodeEntrypoint, 'exports.handler = () => {};'),
         fs.writeFile(
           packagerPath,
-          `exports.version = 1;
-exports.prepareGoFunction = ({ userServerPath }) => ({
-  files: {
-    executable: { fsPath: userServerPath, mode: 0o755 },
-    'user-server': { fsPath: userServerPath, mode: 0o755 },
-  },
-});`
+          `exports.version = 2;
+exports.prepareGoFunction = async ({ userServerPath, type }) => {
+  if (type !== 'route') throw new Error('Expected route packaging');
+  return { handler: 'registry.example.com/next-go@sha256:' + require('node:crypto').createHash('sha256')
+    .update(await require('node:fs/promises').readFile(userServerPath)).digest('hex') };
+};`
         ),
       ]);
       const goOutputs = [
@@ -263,11 +265,12 @@ exports.prepareGoFunction = ({ userServerPath }) => ({
         distDir,
         buildId: 'go-routing',
         nextVersion: '16.4.0-canary.38',
-        config: {
-          basePath: '/base',
-          pageExtensions: ['tsx', 'ts'],
-          experimental: {},
-        },
+        config: await loadConfig(PHASE_PRODUCTION_BUILD, root, {
+          customConfig: {
+            basePath: '/base',
+            pageExtensions: ['tsx', 'ts'],
+          },
+        }),
         outputs: {
           appRoutes: goOutputs,
           appPages: [
@@ -425,21 +428,16 @@ exports.prepareGoFunction = ({ userServerPath }) => ({
           await fs.readFile(path.join(functionDir, '.vc-config.json'), 'utf8')
         );
         expect(functionConfig).toEqual({
-          runtime: 'executable',
-          handler: 'executable',
+          runtime: 'container',
+          handler: `registry.example.com/next-go@sha256:${createHash('sha256').update('precompiled server').digest('hex')}`,
           runtimeLanguage: 'go',
           architecture: 'x86_64',
           supportsResponseStreaming: true,
           operationType: 'API',
           framework: { slug: 'nextjs', version: context.nextVersion },
         });
-        expect(
-          await fs.readFile(path.join(functionDir, 'user-server'), 'utf8')
-        ).toBe('precompiled server');
         expect((await fs.readdir(functionDir)).sort()).toEqual([
           '.vc-config.json',
-          'executable',
-          'user-server',
         ]);
       }
       const nodeConfig = JSON.parse(

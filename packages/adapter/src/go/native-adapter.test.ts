@@ -280,7 +280,11 @@ describe('native adapter parity with the JavaScript adapter', () => {
           },
         };
         const goCtx = structuredClone(ctx);
-        await loadReferenceAdapter().onBuildComplete!(ctx);
+        const reference = loadReferenceAdapter();
+        if (!reference.onBuildComplete) {
+          throw new Error('Missing reference adapter onBuildComplete hook');
+        }
+        await reference.onBuildComplete(ctx);
         const expected = await tree(path.join(distDir, 'output'));
         await fs.rm(path.join(distDir, 'output'), { recursive: true });
         await require('../../dist/go/index.js').onBuildComplete(goCtx);

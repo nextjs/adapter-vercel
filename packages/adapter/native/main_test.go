@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -85,5 +88,92 @@ func TestPrerenderUnicodeOffsetAndAbsentValues(t *testing.T) {
 	}
 	if string(read(filepath.Join(root, "functions/blog.rsc.prerender-fallback.rsc"))) != state {
 		t.Fatal("fallback changed")
+	}
+}
+
+func TestLinkOnceHardLinksDeduplicatesAndFallsBack(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "source.txt")
+	check(os.WriteFile(src, []byte("hello"), 0644))
+	dst := filepath.Join(root, "out/dest.txt")
+
+	var deduper linkDeduper
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deduper.linkOnce(src, dst)
+		}()
+	}
+	wg.Wait()
+
+	srcInfo, err := os.Stat(src)
+	check(err)
+	dstInfo, err := os.Stat(dst)
+	check(err)
+	if !os.SameFile(srcInfo, dstInfo) {
+		t.Fatal("expected hard link to share file identity")
+	}
+
+	// Fallback to copy when os.Link fails.
+	prevLink := linkFile
+	linkFile = func(_, _ string) error { return errors.New("EXDEV") }
+	t.Cleanup(func() { linkFile = prevLink })
+
+	copyDst := filepath.Join(root, "out/copied.txt")
+	deduper.linkOnce(src, copyDst)
+	copyInfo, err := os.Stat(copyDst)
+	check(err)
+	if os.SameFile(srcInfo, copyInfo) {
+		t.Fatal("expected copied fallback to be a distinct file")
+	}
+	if string(read(copyDst)) != "hello" {
+		t.Fatal("copied fallback content mismatch")
+	}
+}
+
+func TestShouldEmitAfterCacheBypass(t *testing.T) {
+	if shouldEmitAfterCacheBypass(object{"cacheComponents": false, "htmlLimitedBots": "bot"}) {
+		t.Fatal("should be false without cacheComponents")
+	}
+	if !shouldEmitAfterCacheBypass(object{"cacheComponents": true, "htmlLimitedBots": strings.Repeat("x", 5120)}) {
+		t.Fatal("should accept exact 5120 byte limit")
+	}
+	if shouldEmitAfterCacheBypass(object{"cacheComponents": true, "htmlLimitedBots": strings.Repeat("x", 5121)}) {
+		t.Fatal("should reject 5121 ASCII bytes")
+	}
+	if shouldEmitAfterCacheBypass(object{"cacheComponents": true, "htmlLimitedBots": strings.Repeat("é", 2560) + "x"}) {
+		t.Fatal("should reject 5121 UTF-8 bytes")
+	}
+	if !shouldEmitAfterCacheBypass(object{"cacheComponents": true, "htmlLimitedBots": strings.Repeat("é", 2560)}) {
+		t.Fatal("should accept exact 5120 UTF-8 bytes")
+	}
+}
+
+func TestPrerenderOnMissAndMetadataSourceLookup(t *testing.T) {
+	cases := []struct {
+		input object
+		want  string
+	}{
+		{object{"routeType": "page", "response": "complete", "compute": "static"}, "sync"},
+		{object{"routeType": "page", "response": "empty", "compute": "blocking"}, "sync"},
+		{object{"routeType": "shell", "response": "initial", "compute": "resuming"}, "dynamic"},
+		{object{"routeType": "page", "response": "empty", "compute": "dynamic"}, "dynamic"},
+		{object{"routeType": "route", "response": "complete", "compute": "static"}, ""},
+		{object{"response": "complete", "compute": "static"}, ""},
+		{object{"routeType": "page", "compute": "static"}, ""},
+	}
+	for _, tc := range cases {
+		if got := prerenderOnMiss(tc.input); got != tc.want {
+			t.Fatalf("prerenderOnMiss(%v) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	root := t.TempDir()
+	mkdir(filepath.Join(root, "app"))
+	check(os.WriteFile(filepath.Join(root, "app/favicon.ico"), nil, 0644))
+	if got := sourceFile(root, "/favicon.ico/route", nil, nil, false, true, true); got != "" {
+		t.Fatalf("expected unresolved metadata route, got %q", got)
 	}
 }

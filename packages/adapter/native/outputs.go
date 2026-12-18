@@ -45,7 +45,9 @@ func (a *adapter) staticFiles() {
 		if filepath.Ext(str(o["filePath"])) == ".html" {
 			suffix = ".html"
 		}
-		copyFile(str(o["filePath"]), outputPath(filepath.Join(a.outputDir, "static"), str(o["pathname"])+suffix))
+		dst := outputPath(filepath.Join(a.outputDir, "static"), str(o["pathname"])+suffix)
+		a.ensureDir(filepath.Dir(dst))
+		a.links.linkOnce(str(o["filePath"]), dst)
 	})
 	write(outputPath(filepath.Join(a.outputDir, "static"), join(str(a.Config["basePath"]), "_next/static/not-found.txt")), []byte("Not Found"))
 	if len(immutable) > 0 {
@@ -138,13 +140,16 @@ func (a *adapter) handler(middleware bool, envLoader string) []byte {
 }
 
 func (a *adapter) nodeOutputs(outputs []any, middleware bool) {
-	if len(outputs) == 0 {
+	if middleware && len(outputs) == 0 {
 		return
 	}
 	manifestPath := filepath.Join(a.DistDir, "routes-manifest-deterministic.json")
 	manifest := deterministicManifest(read(filepath.Join(a.DistDir, "routes-manifest.json")))
 	manifestHash := hash(manifest)
 	write(manifestPath, manifest)
+	if len(outputs) == 0 {
+		return
+	}
 	manifestRel := join(rel(a.RepoRoot, a.DistDir), "routes-manifest.json")
 	projectRel := rel(a.RepoRoot, a.ProjectDir)
 	envFiles, envHashes := object{}, object{}
@@ -337,9 +342,28 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func prerenderOnMiss(o object) string {
+	routeType, hasRouteType := o["routeType"]
+	response, hasResponse := o["response"]
+	if !hasRouteType || routeType == nil || routeType == "route" || !hasResponse || response == nil {
+		return ""
+	}
+	switch o["compute"] {
+	case "static", "blocking":
+		return "sync"
+	case "dynamic", "resuming":
+		return "dynamic"
+	default:
+		return ""
+	}
+}
+
 func (a *adapter) prerenders(outputs []any) {
+	if len(outputs) == 0 {
+		return
+	}
 	functions := filepath.Join(a.outputDir, "functions")
-	mkdir(functions)
+	a.ensureDir(functions)
 	a.parallel("prerenders", outputs, func(o object) {
 		name := str(o["pathname"])
 		cfg := obj(o["config"])
@@ -359,8 +383,8 @@ func (a *adapter) prerenders(outputs []any) {
 		}
 		parentDir := outputPath(functions, a.normalized(str(parent["pathname"]))+".func")
 		prerenderDir := outputPath(functions, a.normalized(name)+".func")
+		a.ensureDir(filepath.Dir(configPath))
 		if name != str(parent["pathname"]) {
-			mkdir(filepath.Dir(prerenderDir))
 			err := os.Symlink(rel(filepath.Dir(prerenderDir), parentDir), prerenderDir)
 			if !os.IsExist(err) {
 				check(err)
@@ -397,9 +421,14 @@ func (a *adapter) prerenders(outputs []any) {
 			result["partialFallback"] = cfg["partialFallback"]
 		}
 		setFrom(result, "experimentalBypassFor", cfg, "bypassFor")
-		if compute, ok := o["compute"]; ok {
+		if onMiss := prerenderOnMiss(o); onMiss != "" {
+			result["onMiss"] = onMiss
+		}
+		if compute, ok := o["compute"]; ok && compute != nil {
 			metadata := object{"compute": compute}
-			setFrom(metadata, "htmlSize", o, "htmlSize")
+			if htmlSize, ok := o["htmlSize"]; ok && htmlSize != nil {
+				metadata["htmlSize"] = htmlSize
+			}
 			result["initialMetadata"] = metadata
 		}
 		result["initialHeaders"] = headers
@@ -415,7 +444,7 @@ func (a *adapter) prerenders(outputs []any) {
 		}
 		writeJSONOnce(configPath, result)
 		if file != "" && fallbackPath != "" && state == "" {
-			copyFile(file, fallbackPath)
+			a.links.linkOnce(file, fallbackPath)
 		}
 		if o["fallback"] != nil && len(headers) == 0 {
 			panic("empty initialHeaders")

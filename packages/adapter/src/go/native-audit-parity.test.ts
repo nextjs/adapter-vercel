@@ -158,11 +158,14 @@ it.each([
       const executable = await write('proxy-executable', 'proxy binary');
       process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH = await write(
         'packager.cjs',
-        `exports.version = 1;
-        exports.prepareGoFunction = async ({ userServerPath }) => ({ files: {
-          executable: { fsPath: ${JSON.stringify(executable)}, mode: 0o755 },
-          'user-server': { fsPath: userServerPath, mode: 0o755 },
-        } });`
+        `exports.version = 2;
+        exports.prepareGoFunction = async ({ userServerPath, type }) => {
+          if (type !== 'middleware') throw new Error('Expected middleware packaging');
+          return { files: {
+            executable: { fsPath: ${JSON.stringify(executable)}, mode: 0o755 },
+            'user-server': { fsPath: userServerPath, mode: 0o755 },
+          } };
+        };`
       );
       await write(`${scenario.sourcePage.slice(1)}.go`, 'package main');
       ctx.config.basePath = scenario.basePath;

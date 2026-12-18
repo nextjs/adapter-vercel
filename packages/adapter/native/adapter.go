@@ -8,6 +8,19 @@ import (
 	"sync"
 )
 
+const maxHTMLLimitedBotsRegexBytes = 5120
+
+func shouldEmitAfterCacheBypass(config object) bool {
+	if !truth(config["cacheComponents"]) {
+		return false
+	}
+	pattern, ok := config["htmlLimitedBots"].(string)
+	if !ok {
+		panic("htmlLimitedBots must be a string when cacheComponents is enabled")
+	}
+	return len(pattern) <= maxHTMLLimitedBotsRegexBytes
+}
+
 type adapter struct {
 	request
 	outputDir                                                                 string
@@ -22,11 +35,21 @@ type adapter struct {
 	sharedHashMaps                                                            map[float64]*metadataMap
 	hashMu                                                                    sync.Mutex
 	sourceFiles                                                               sync.Map
+	createdDirs                                                               sync.Map
+	links                                                                     linkDeduper
 	workers                                                                   *outputWorkers
 	sourceRoot                                                                string
 	sourceTypes                                                               []string
 	goPathnames, otherPathnames                                               map[string]bool
 	hasApp, hasAppPages, hasPages, hasMiddleware, has404, has500, hasNotFound bool
+}
+
+func (a *adapter) ensureDir(dir string) {
+	if _, ok := a.createdDirs.Load(dir); ok {
+		return
+	}
+	mkdir(dir)
+	a.createdDirs.Store(dir, struct{}{})
 }
 
 func newAdapter(req request) *adapter {
@@ -66,6 +89,25 @@ func build(req request) {
 		a.goPathnames[str(obj(output)["pathname"])] = true
 	}
 	mkdir(a.outputDir)
+	if shouldEmitAfterCacheBypass(req.Config) {
+		a.vercelConfig["afterCacheBypass"] = []any{
+			object{
+				"name": "HTML Limited Bots",
+				"hasAll": []any{
+					object{
+						"type":  "request.header",
+						"key":   "user-agent",
+						"value": object{"re": str(req.Config["htmlLimitedBots"])},
+					},
+					object{
+						"type":  "cache.response.header",
+						"key":   "x-next-prelude-metadata",
+						"value": object{"eq": "0"},
+					},
+				},
+			},
+		}
+	}
 	i18n := obj(req.Config["i18n"])
 	if i18n["domains"] != nil {
 		domains := []any{}
@@ -294,7 +336,7 @@ func (a *adapter) routes(middleware []any) []any {
 		add(object{"src": join("/", base, "_next/data/(.*)"), "dest": join("/", base, "_next/data/$1"), "check": true})
 	}
 	if a.hasApp {
-		add(object{"src": join("/", base, `/index(\.action|\.rsc)`), "dest": root, "continue": true})
+		add(object{"src": join("/", base, `/index\.rsc`), "dest": root, "continue": true})
 	}
 	out = append(out, after...)
 	if a.hasApp {

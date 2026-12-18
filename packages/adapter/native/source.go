@@ -11,6 +11,17 @@ func usesSrcDirectory(root string) bool {
 	return directory(filepath.Join(root, "src/pages")) || directory(filepath.Join(root, "src/app"))
 }
 
+func isDirectoryLookup(name string) bool {
+	info, err := os.Lstat(name)
+	if err != nil {
+		if os.IsNotExist(err) || isNotDirError(err) {
+			return false
+		}
+		panic(err)
+	}
+	return info.IsDir()
+}
+
 func sourceFile(workPath, page string, extensions, types []string, src, extensionless, directoryIndex bool) string {
 	if extensions == nil {
 		extensions = []string{"js", "jsx", "ts", "tsx"}
@@ -39,8 +50,7 @@ func sourceFile(workPath, page string, extensions, types []string, src, extensio
 				return rel(workPath, candidate)
 			}
 		}
-		info, err := os.Lstat(base)
-		if directoryIndex && err == nil && info.IsDir() {
+		if directoryIndex && isDirectoryLookup(base) {
 			names := []string{"index"}
 			if typ != "pages" {
 				names = []string{"page", "route"}

@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 type object = map[string]any
@@ -252,6 +253,60 @@ func outputPath(root, pathname string) string {
 	}
 	return p
 }
+
+var linkFile = os.Link
+
+type inFlightLink struct {
+	done chan struct{}
+	err  any
+}
+
+type linkDeduper struct {
+	mu       sync.Mutex
+	inFlight map[string]*inFlightLink
+}
+
+func (d *linkDeduper) linkOnce(src, dst string) {
+	d.mu.Lock()
+	if d.inFlight == nil {
+		d.inFlight = make(map[string]*inFlightLink)
+	}
+	if call, ok := d.inFlight[dst]; ok {
+		d.mu.Unlock()
+		<-call.done
+		if call.err != nil {
+			panic(call.err)
+		}
+		return
+	}
+	call := &inFlightLink{done: make(chan struct{})}
+	d.inFlight[dst] = call
+	d.mu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			call.err = r
+		}
+		d.mu.Lock()
+		delete(d.inFlight, dst)
+		d.mu.Unlock()
+		close(call.done)
+		if call.err != nil {
+			panic(call.err)
+		}
+	}()
+
+	linkOrCopy(src, dst)
+}
+
+func linkOrCopy(src, dst string) {
+	mkdir(filepath.Dir(dst))
+	check(os.RemoveAll(dst))
+	if err := linkFile(src, dst); err != nil {
+		copyEntry(src, dst)
+	}
+}
+
 func copyFile(src, dst string) {
 	check(os.RemoveAll(dst))
 	copyEntry(src, dst)

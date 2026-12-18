@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+const goImageDir = "image"
+
 func isObject(v any) bool { _, ok := v.(map[string]any); return ok }
 
 func assertGoPathname(value any, description string) {
@@ -50,8 +52,11 @@ func assertGoRouteOutput(o object) {
 	if !isObject(o["assets"]) || !isObject(o["assetsHashes"]) || !isObject(o["config"]) {
 		panic("Go outputs require assets, assetsHashes, and config objects")
 	}
+}
+
+func assertGoAssets(assets object) {
 	paths, files := map[string]string{}, map[string]bool{}
-	for destination, source := range obj(o["assets"]) {
+	for destination, source := range assets {
 		parts := strings.Split(destination, "/")
 		if destination == "" || strings.ContainsAny(destination, "\\\x00") || strings.HasPrefix(destination, "/") || (len(destination) > 1 && destination[1] == ':') {
 			panic("Invalid Go asset destination: expected a normalized relative file path")
@@ -135,7 +140,8 @@ func collectGoRouteOutputs(outputs object) []any {
 }
 
 func (a *adapter) goSourceFile(page string) string {
-	source := sourceFile(a.ProjectDir, page, []string{"go"}, []string{"app"}, !directory(filepath.Join(a.ProjectDir, "app")), false, false)
+	usesSrc := !directory(filepath.Join(a.ProjectDir, "app")) && directory(filepath.Join(a.ProjectDir, "src", "app"))
+	source := sourceFile(a.ProjectDir, page, []string{"go"}, []string{"app"}, usesSrc, false, false)
 	if source == "" || !strings.HasSuffix(source, "/route.go") {
 		panic("Could not resolve Go route.go source for " + page)
 	}
@@ -172,7 +178,12 @@ func existingGoFunction(name string) bool {
 	if err != nil {
 		goOutputCollision(name)
 	}
-	if err := json.Unmarshal(data, &previous); err != nil || previous["runtime"] != "executable" || previous["handler"] != "executable" || previous["runtimeLanguage"] != "go" || obj(previous["framework"])["slug"] != "nextjs" {
+	if err := json.Unmarshal(data, &previous); err != nil {
+		goOutputCollision(name)
+	}
+	isContainer := previous["runtime"] == "container"
+	isExecutable := previous["runtime"] == "executable" && previous["handler"] == "executable"
+	if (!isContainer && !isExecutable) || previous["runtimeLanguage"] != "go" || obj(previous["framework"])["slug"] != "nextjs" {
 		goOutputCollision(name)
 	}
 	return true
@@ -198,21 +209,78 @@ func ensureGoFunctionParent(root, name string) {
 	}
 }
 
-func preparedGoFiles(value any) object {
-	if !isObject(value) || !isObject(obj(value)["files"]) {
-		panic("Invalid Go packager response")
+type preparedGoFunction struct {
+	executable map[string]object
+	handler    string
+	imageDir   string
+}
+
+func isGoExecutableFile(value any) bool {
+	if !isObject(value) {
+		return false
 	}
-	files := obj(obj(value)["files"])
-	if len(files) != 2 || files["executable"] == nil || files["user-server"] == nil {
-		panic("Go packager must provide executable and user-server files")
+	file := obj(value)
+	if len(file) != 2 {
+		return false
 	}
-	for _, entry := range files {
-		file := obj(entry)
-		if !filepath.IsAbs(str(file["fsPath"])) || file["mode"] != float64(0755) {
-			panic("Go packager files must have absolute paths and mode 0755")
+	fsPath, ok := file["fsPath"].(string)
+	if !ok || !filepath.IsAbs(fsPath) {
+		return false
+	}
+	mode, ok := file["mode"].(float64)
+	return ok && mode == float64(0755)
+}
+
+func parsePreparedGoFunction(value any) preparedGoFunction {
+	if isObject(value) {
+		m := obj(value)
+		if rawFiles, hasFiles := m["files"]; hasFiles {
+			if len(m) != 1 || !isObject(rawFiles) {
+				panic("Go packager must provide executable and user-server files")
+			}
+			files := obj(rawFiles)
+			if len(files) != 2 || !isGoExecutableFile(files["executable"]) || !isGoExecutableFile(files["user-server"]) {
+				panic("Go packager must provide executable and user-server files")
+			}
+			return preparedGoFunction{
+				executable: map[string]object{
+					"executable":  obj(files["executable"]),
+					"user-server": obj(files["user-server"]),
+				},
+			}
+		}
+		handler, ok := m["handler"].(string)
+		if !ok || handler == "" {
+			panic("Go packager must return a container image handler and optional image")
+		}
+		for key := range m {
+			if key != "handler" && key != "image" {
+				panic("Go packager must return a container image handler and optional image")
+			}
+		}
+		imageDir := ""
+		if rawImage, hasImage := m["image"]; hasImage {
+			if !isObject(rawImage) {
+				panic("Go packager image must be an OCI layout with an absolute directory")
+			}
+			img := obj(rawImage)
+			dir, ok := img["directory"].(string)
+			if img["type"] != "oci-layout" || !ok || !filepath.IsAbs(dir) {
+				panic("Go packager image must be an OCI layout with an absolute directory")
+			}
+			for key := range img {
+				if key != "type" && key != "directory" {
+					panic("Go packager image must be an OCI layout with an absolute directory")
+				}
+			}
+			imageDir = dir
+		}
+		return preparedGoFunction{
+			handler:  handler,
+			imageDir: imageDir,
 		}
 	}
-	return files
+	panic("Go packager must return a container image handler and optional image")
 }
 
 func goRegions(value any) any {
@@ -248,11 +316,11 @@ func goRegions(value any) any {
 	return result
 }
 
-func copyRegularFile(source, destination string, mode os.FileMode) {
+func copyRegularFile(source, destination, assetName string, mode os.FileMode) {
 	info, err := os.Stat(source)
 	check(err)
 	if !info.Mode().IsRegular() {
-		panic("Go asset is not a regular file: " + source)
+		panic("Go asset is not a regular file: " + assetName)
 	}
 	check(os.MkdirAll(filepath.Dir(destination), 0777))
 	in, err := os.Open(source)
@@ -267,7 +335,27 @@ func copyRegularFile(source, destination string, mode os.FileMode) {
 	check(os.Chmod(destination, mode))
 }
 
+func copyLayoutDir(src, dst string) {
+	info, err := os.Stat(src)
+	check(err)
+	if !info.IsDir() {
+		panic("Go OCI layout is not a directory: " + src)
+	}
+	copyEntry(src, dst)
+}
+
+type preparedGoOutput struct {
+	functionDir    string
+	functionConfig object
+	prepared       preparedGoFunction
+	assets         object
+}
+
 func (a *adapter) goOutputs(outputs []any) {
+	if len(outputs) == 0 {
+		return
+	}
+	functions := filepath.Join(a.outputDir, "functions")
 	paths := map[string]string{}
 	for _, entry := range outputs {
 		o := obj(entry)
@@ -279,6 +367,9 @@ func (a *adapter) goOutputs(outputs []any) {
 		}
 		paths[key] = name
 	}
+
+	// Validate and prepare every output before writing any function directories.
+	preparedOutputs := make([]preparedGoOutput, 0, len(outputs))
 	for _, entry := range outputs {
 		o := obj(entry)
 		var source string
@@ -294,47 +385,73 @@ func (a *adapter) goOutputs(outputs []any) {
 		}
 		options := clone(a.functionOptions(source, str(o["pathname"])))
 		cfg := obj(o["config"])
-		prepared := preparedGoFiles(a.GoFunctions[str(o["id"])])
 		if architecture := str(options["architecture"]); architecture != "" && architecture != "x86_64" {
 			panic("Go target architecture conflicts with function configuration for " + source)
 		}
-		functions := filepath.Join(a.outputDir, "functions")
-		name := outputPath(functions, a.goOutputName(o))
-		ensureGoFunctionParent(functions, name)
-		existingGoFunction(name)
-		stage, err := os.MkdirTemp(filepath.Dir(name), ".go-function-")
+		if options["regions"] == nil {
+			if regions := goRegions(cfg["preferredRegion"]); regions != nil {
+				options["regions"] = regions
+			}
+		}
+		prepared := parsePreparedGoFunction(a.GoFunctions[str(o["id"])])
+		assets := obj(o["assets"])
+		if prepared.executable != nil {
+			assertGoAssets(assets)
+			options["runtime"] = "executable"
+			options["handler"] = "executable"
+		} else {
+			if len(assets) > 0 {
+				panic(fmt.Sprintf("Go function %s cannot include separate assets because it runs as a container image. Embed them in the executable, for example with go:embed.", source))
+			}
+			options["runtime"] = "container"
+			options["handler"] = prepared.handler
+			if prepared.imageDir != "" {
+				options["image"] = object{
+					"type": "oci-layout",
+					"path": goImageDir,
+				}
+			}
+		}
+		options["runtimeLanguage"] = "go"
+		options["architecture"] = "x86_64"
+		options["supportsResponseStreaming"] = true
+		if cfg["maxDuration"] != nil {
+			options["maxDuration"] = cfg["maxDuration"]
+		}
+		options["operationType"] = "API"
+		options["framework"] = object{"slug": "nextjs", "version": a.NextVersion}
+		preparedOutputs = append(preparedOutputs, preparedGoOutput{
+			functionDir:    outputPath(functions, a.goOutputName(o)),
+			functionConfig: options,
+			prepared:       prepared,
+			assets:         assets,
+		})
+	}
+
+	for _, item := range preparedOutputs {
+		ensureGoFunctionParent(functions, item.functionDir)
+		existingGoFunction(item.functionDir)
+		stage, err := os.MkdirTemp(filepath.Dir(item.functionDir), ".go-function-")
 		check(err)
 		func() {
 			defer os.RemoveAll(stage)
-			for destination, value := range obj(o["assets"]) {
-				info, err := os.Stat(str(value))
-				check(err)
-				copyRegularFile(str(value), outputPath(stage, destination), info.Mode().Perm())
-			}
-			for destination, value := range prepared {
-				file := obj(value)
-				copyRegularFile(str(file["fsPath"]), filepath.Join(stage, destination), 0755)
-			}
-			options["runtime"] = "executable"
-			options["handler"] = "executable"
-			options["runtimeLanguage"] = "go"
-			options["architecture"] = "x86_64"
-			options["supportsResponseStreaming"] = true
-			if cfg["maxDuration"] != nil {
-				options["maxDuration"] = cfg["maxDuration"]
-			}
-			if options["regions"] == nil {
-				if regions := goRegions(cfg["preferredRegion"]); regions != nil {
-					options["regions"] = regions
+			if item.prepared.executable != nil {
+				for destination, value := range item.assets {
+					info, err := os.Stat(str(value))
+					check(err)
+					copyRegularFile(str(value), outputPath(stage, destination), destination, info.Mode().Perm())
 				}
+				for destination, file := range item.prepared.executable {
+					copyRegularFile(str(file["fsPath"]), filepath.Join(stage, destination), destination, 0755)
+				}
+			} else if item.prepared.imageDir != "" {
+				copyLayoutDir(item.prepared.imageDir, filepath.Join(stage, goImageDir))
 			}
-			options["operationType"] = "API"
-			options["framework"] = object{"slug": "nextjs", "version": a.NextVersion}
-			writeJSON(filepath.Join(stage, ".vc-config.json"), options)
-			if existingGoFunction(name) {
-				check(os.RemoveAll(name))
+			writeJSON(filepath.Join(stage, ".vc-config.json"), item.functionConfig)
+			if existingGoFunction(item.functionDir) {
+				check(os.RemoveAll(item.functionDir))
 			}
-			check(os.Rename(stage, name))
+			check(os.Rename(stage, item.functionDir))
 		}()
 	}
 }

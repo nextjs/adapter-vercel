@@ -53,6 +53,27 @@ it.each([undefined, '', '0', 'true', '1'])(
       );
       const adapter = require('../dist/index.js');
       expect(adapter.name).toBe('Vercel');
+      const capabilities = adapter.getCapabilities({
+        config: {
+          ...defaultConfig,
+          cacheComponents: true,
+          htmlLimitedBots: 'Discordbot',
+        },
+      });
+      expect(capabilities).toEqual({
+        supportsHtmlLimitedBotPrerenders: true,
+        supportsPrerenderMethodBypass: true,
+        minimalModeOnly: true,
+      });
+      const modified = await adapter.modifyConfig(
+        { ...defaultConfig, experimental: { ...defaultConfig.experimental } },
+        {
+          phase: 'phase-production-build',
+          nextVersion: '16.6.0-canary.18',
+          projectDir,
+        }
+      );
+      expect(modified.experimental.supportsImmutableAssets).toBe(false);
       await adapter.onBuildComplete({
         projectDir,
         repoRoot: projectDir,

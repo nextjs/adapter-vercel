@@ -93,6 +93,10 @@ func runContract(operation string) (result any, failure object) {
 		a.nodeOutputs(input.Values, input.Middleware)
 	case "handlePrerenderOutputs":
 		a.prerenders(input.Values)
+	case "handleStaticOutputs":
+		a.Outputs = object{"staticFiles": input.Values}
+		a.staticFiles()
+		return a.vercelConfig["overrides"], nil
 	default:
 		panic("Unknown native contract operation: " + operation)
 	}

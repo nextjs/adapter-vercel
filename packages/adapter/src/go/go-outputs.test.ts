@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,10 +21,13 @@ describe('hosted Go route outputs', () => {
   let root: string;
   let projectDir: string;
   let vercelOutputDir: string;
-  let proxyPath: string;
   let binaryPath: string;
+  let proxyPath: string;
   let assetPath: string;
   let packagerPath: string;
+  let packagerCalls: string;
+  let layoutDir: string;
+  let packagerIndex = 0;
   const savedEnv = {
     packager: process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH,
     config: process.env.NEXT_ADAPTER_VERCEL_CONFIG,
@@ -36,13 +40,15 @@ describe('hosted Go route outputs', () => {
     vercelOutputDir = path.join(projectDir, '.next', 'output');
     await fs.mkdir(projectDir, { recursive: true });
     await writeSource('/api/hello/route');
-    proxyPath = path.join(root, 'proxy');
     binaryPath = path.join(root, 'compiled-route');
+    proxyPath = path.join(root, 'proxy');
     assetPath = path.join(root, 'message.txt');
     packagerPath = path.join(root, 'packager.cjs');
+    packagerCalls = path.join(root, 'packager-calls.jsonl');
+    layoutDir = path.join(root, 'layouts');
     await Promise.all([
-      fs.writeFile(proxyPath, 'proxy binary'),
       fs.writeFile(binaryPath, 'precompiled application'),
+      fs.writeFile(proxyPath, 'proxy binary'),
       fs.writeFile(assetPath, 'hello asset'),
     ]);
     process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH = packagerPath;
@@ -72,7 +78,7 @@ describe('hosted Go route outputs', () => {
       pathname: '/api/hello',
       sourcePage: '/api/hello/route',
       filePath: binaryPath,
-      assets: { 'data/message.txt': assetPath },
+      assets: {},
       assetsHashes: {},
       config: {},
       ...overrides,
@@ -109,6 +115,10 @@ describe('hosted Go route outputs', () => {
     };
   }
 
+  async function collect(outputs: ReturnType<typeof collections>) {
+    return collectGoRouteOutputs(outputs);
+  }
+
   function handle(outputs: GoRouteOutput[], config = {}) {
     return handleGoOutputs(outputs, {
       projectDir,
@@ -118,17 +128,58 @@ describe('hosted Go route outputs', () => {
     });
   }
 
-  async function writePackager(extraSource = '') {
+  function imageDigest(binary: string) {
+    return `sha256:${createHash('sha256').update(binary).digest('hex')}`;
+  }
+
+  function imageHandler(binary: string) {
+    return `registry.example.com/next-go@${imageDigest(binary)}`;
+  }
+
+  async function calls() {
+    const contents = await fs.readFile(packagerCalls, 'utf8').catch(() => '');
+    return contents.trim()
+      ? contents
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+      : [];
+  }
+
+  async function writePackager(extraSource = '', layout = false) {
+    packagerPath = path.join(root, `packager-${packagerIndex++}.cjs`);
+    process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH = packagerPath;
     await fs.writeFile(
       packagerPath,
       `
-      exports.version = 1;
-      exports.prepareGoFunction = async ({ userServerPath }) => ({
-        files: {
-          executable: { fsPath: ${JSON.stringify(proxyPath)}, mode: 0o755 },
-          'user-server': { fsPath: userServerPath, mode: 0o755 },
-        },
-      });
+      const fs = require('node:fs/promises');
+      const path = require('node:path');
+      const { createHash } = require('node:crypto');
+      const record = (event) => fs.appendFile(${JSON.stringify(packagerCalls)}, JSON.stringify(event) + '\\n');
+      exports.version = 2;
+      exports.prepareGoFunction = async ({ userServerPath, type }) => {
+        await record({ prepare: userServerPath, type });
+        if ((type === 'middleware' && !exports.container) || exports.executable) {
+          return { files: {
+            executable: { fsPath: ${JSON.stringify(proxyPath)}, mode: 0o755 },
+            'user-server': { fsPath: userServerPath, mode: 0o755 },
+          } };
+        }
+        const binary = await fs.readFile(userServerPath);
+        const digest = createHash('sha256').update(binary).digest('hex');
+        if (${layout}) {
+          const directory = path.join(${JSON.stringify(layoutDir)}, digest);
+          await fs.mkdir(path.join(directory, 'blobs', 'sha256'), { recursive: true });
+          await fs.writeFile(path.join(directory, 'oci-layout'), JSON.stringify({ imageLayoutVersion: '1.0.0' }));
+          await fs.writeFile(path.join(directory, 'index.json'), JSON.stringify({ schemaVersion: 2 }));
+          await fs.writeFile(path.join(directory, 'blobs', 'sha256', digest), binary);
+          return { handler: 'sha256:' + digest, image: { type: 'oci-layout', directory } };
+        }
+        return { handler: 'registry.example.com/next-go@sha256:' + digest };
+      };
+      exports.close = async () => {
+        await record({ close: true });
+      };
       ${extraSource}
     `
     );
@@ -148,37 +199,28 @@ describe('hosted Go route outputs', () => {
     );
   }
 
-  it('packages separate Go functions with executable modes, assets and no Node grouping metadata', async () => {
+  it('packages separate Go container functions with only config and no Node grouping metadata', async () => {
     const secondBinaryPath = path.join(root, 'compiled-other-route');
-    const secondAssetPath = path.join(root, 'other-message.txt');
     await Promise.all([
       writeSource('/api/other/route'),
       fs.writeFile(secondBinaryPath, 'other precompiled application'),
-      fs.writeFile(secondAssetPath, 'other asset'),
     ]);
-    const first = output({ assets: { 'data/hello.txt': assetPath } });
+    const first = output();
     const second = output({
       id: 'app/api/other/route',
       pathname: '/api/other',
       sourcePage: '/api/other/route',
       filePath: secondBinaryPath,
-      assets: { 'data/other.txt': secondAssetPath },
     });
     await handle([first, second]);
-    for (const { route, binary, asset, contents, otherAsset } of [
+    for (const { route, binary } of [
       {
         route: 'api/hello',
         binary: 'precompiled application',
-        asset: 'data/hello.txt',
-        contents: 'hello asset',
-        otherAsset: 'data/other.txt',
       },
       {
         route: 'api/other',
         binary: 'other precompiled application',
-        asset: 'data/other.txt',
-        contents: 'other asset',
-        otherAsset: 'data/hello.txt',
       },
     ]) {
       const functionDir = path.join(
@@ -187,36 +229,25 @@ describe('hosted Go route outputs', () => {
         `${route}.func`
       );
       expect(await readConfig(route)).toEqual({
-        runtime: 'executable',
-        handler: 'executable',
+        runtime: 'container',
+        handler: imageHandler(binary),
         runtimeLanguage: 'go',
         architecture: 'x86_64',
         supportsResponseStreaming: true,
         operationType: 'API',
         framework: { slug: 'nextjs', version: '16.3.0-canary.96' },
       });
-      expect(
-        await fs.readFile(path.join(functionDir, 'user-server'), 'utf8')
-      ).toBe(binary);
-      expect(
-        await fs.readFile(path.join(functionDir, 'executable'), 'utf8')
-      ).toBe('proxy binary');
-      expect(await fs.readFile(path.join(functionDir, asset), 'utf8')).toBe(
-        contents
-      );
-      await expect(
-        fs.stat(path.join(functionDir, otherAsset))
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-      expect(
-        (await fs.stat(path.join(functionDir, 'user-server'))).mode & 0o777
-      ).toBe(0o755);
-      expect(
-        (await fs.stat(path.join(functionDir, 'executable'))).mode & 0o777
-      ).toBe(0o755);
-      expect(await fs.readdir(functionDir)).not.toContain(
-        '___next_launcher.cjs'
-      );
+      expect(await fs.readdir(functionDir)).toEqual(['.vc-config.json']);
     }
+    const events = await calls();
+    expect(events.slice(0, -1)).toEqual(
+      expect.arrayContaining([
+        { prepare: binaryPath, type: 'route' },
+        { prepare: secondBinaryPath, type: 'route' },
+      ])
+    );
+    expect(events).toHaveLength(3);
+    expect(events.at(-1)).toEqual({ close: true });
   });
 
   it('resolves sourcePage under src/app for overrides and route duration precedence', async () => {
@@ -262,18 +293,6 @@ describe('hosted Go route outputs', () => {
       });
     }
   );
-
-  it('normalizes Windows source paths for function overrides', async () => {
-    await fs.rm(path.join(projectDir, 'app'), { recursive: true });
-    await writeSource('/api/hello/route', true);
-    process.env.NEXT_ADAPTER_VERCEL_CONFIG = JSON.stringify({
-      functions: {
-        'src/app/api/hello/route.go': { maxDuration: 42 },
-      },
-    });
-    await handle([output()]);
-    expect(await readConfig()).toMatchObject({ maxDuration: 42 });
-  });
 
   it('requires no new source identity field and resolves App Router Go before Pages Router files', async () => {
     const pageSource = path.join(projectDir, 'pages/api/hello/route.go');
@@ -377,16 +396,41 @@ describe('hosted Go route outputs', () => {
       const source = path.join(projectDir, `${sourcePage.slice(1)}.go`);
       await fs.mkdir(path.dirname(source), { recursive: true });
       await fs.writeFile(source, 'package main');
+      const setupNodePath = path.join(
+        projectDir,
+        'node_modules/next/setup-node-env.js'
+      );
+      const packageJsonPath = path.join(projectDir, '.next/package.json');
+      await fs.mkdir(path.dirname(setupNodePath), { recursive: true });
+      await fs.mkdir(path.dirname(packageJsonPath), { recursive: true });
+      await fs.writeFile(setupNodePath, '// shared Node environment setup');
+      await fs.writeFile(packageJsonPath, JSON.stringify({ type: 'commonjs' }));
+      await fs.chmod(setupNodePath, 0o640);
+      await fs.chmod(packageJsonPath, 0o600);
       const middleware: GoMiddlewareOutput = {
         ...output(),
         type: AdapterOutputType.MIDDLEWARE,
         id: '/_middleware',
         pathname: '/_middleware',
         sourcePage,
-        config: { matchers: [], maxDuration: 42 },
+        assets: {
+          'node_modules/next/setup-node-env.js': setupNodePath,
+          '.next/package.json': packageJsonPath,
+        },
+        config: {
+          matchers: [
+            {
+              source: '/protected/:path*',
+              sourceRegex: '^/protected/.*$',
+              has: undefined,
+              missing: undefined,
+            },
+          ],
+          maxDuration: 42,
+        },
       };
       const all = { ...collections(), middleware };
-      expect(collectGoRouteOutputs(all)).toEqual(
+      expect(await collect(all)).toEqual(
         collectReferenceGoOutputs(all as never)
       );
       const options = {
@@ -404,16 +448,19 @@ describe('hosted Go route outputs', () => {
       const config = await readConfig('_middleware');
       expect(config).toMatchObject({
         runtime: 'executable',
+        handler: 'executable',
         runtimeLanguage: 'go',
         maxDuration: 42,
       });
+      expect(config).not.toHaveProperty('image');
       expect(config).not.toHaveProperty('useWebApi');
       expect(config).not.toHaveProperty('supportsMultiPayloads');
       for (const name of [
         '.vc-config.json',
         'executable',
         'user-server',
-        'data/message.txt',
+        'node_modules/next/setup-node-env.js',
+        '.next/package.json',
       ]) {
         const actual = await fs.readFile(
           path.join(vercelOutputDir, 'functions/_middleware.func', name)
@@ -426,6 +473,19 @@ describe('hosted Go route outputs', () => {
             JSON.parse(expected.toString())
           );
         else expect(actual).toEqual(expected);
+        expect(
+          (
+            await fs.stat(
+              path.join(vercelOutputDir, 'functions/_middleware.func', name)
+            )
+          ).mode & 0o777
+        ).toBe(
+          (
+            await fs.stat(
+              path.join(referenceDir, 'functions/_middleware.func', name)
+            )
+          ).mode & 0o777
+        );
       }
     }
   );
@@ -458,26 +518,25 @@ describe('hosted Go route outputs', () => {
     } catch (error) {
       expected = error as Error;
     }
-    expect(expected).toBeInstanceOf(Error);
-    if (!expected) throw new Error('Expected invalid Go middleware');
-    expect(() => collectGoRouteOutputs(all)).toThrow(expected.message);
+    expect(expected).toBeDefined();
+    expect(() => collectGoRouteOutputs(all)).toThrow(expected?.message);
   });
 
   it('does not load a Go host module for Node-only output', async () => {
     delete process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH;
     const nodeOutput = { ...output(), runtime: 'nodejs' };
-    expect(collectGoRouteOutputs(collections([nodeOutput]))).toEqual([]);
+    expect(await collect(collections([nodeOutput]))).toEqual([]);
     await expect(handle([])).resolves.toBeUndefined();
   });
 
-  it('recognizes Go alongside existing Node and Edge outputs', () => {
+  it('recognizes Go alongside existing Node and Edge outputs', async () => {
     const go = output();
     const all = collections([
       { ...go, runtime: 'nodejs' },
       go,
       { ...go, runtime: 'edge' },
     ]);
-    expect(collectGoRouteOutputs(all)).toEqual([go]);
+    expect(await collect(all)).toEqual([go]);
   });
 
   it.each([
@@ -486,30 +545,34 @@ describe('hosted Go route outputs', () => {
     'pagesApi',
     'staticFiles',
     'middleware',
-  ] as const)('rejects Go in %s', (kind) => {
+  ] as const)('rejects Go in %s', async (kind) => {
     const all = collections();
     if (kind === 'middleware') all.middleware = output();
     else all[kind].push(output());
-    expect(() => collectGoRouteOutputs(all)).toThrow(
+    await expect(collect(all)).rejects.toThrow(
       `Go ${kind} outputs are unsupported`
     );
   });
 
-  it('rejects an unknown runtime instead of silently dropping output', () => {
-    expect(() =>
-      collectGoRouteOutputs(collections([{ ...output(), runtime: 'unknown' }]))
-    ).toThrow('Unsupported Next.js adapter output runtime');
+  it('rejects an unknown runtime instead of silently dropping output', async () => {
+    await expect(
+      collect(collections([{ ...output(), runtime: 'unknown' }]))
+    ).rejects.toThrow('Unsupported Next.js adapter output runtime');
   });
 
-  it('rejects Go prerender parents and duplicate output ids', () => {
+  it('rejects Go prerender parents and duplicate output ids', async () => {
     const all = collections([output()]);
     all.prerenders.push({ parentOutputId: output().id });
-    expect(() => collectGoRouteOutputs(all)).toThrow(
-      'cannot be prerender parents'
+    await expect(collect(all)).rejects.toThrow('cannot be prerender parents');
+    await expect(collect(collections([output(), output()]))).rejects.toThrow(
+      'Duplicate Go output id'
     );
-    expect(() =>
-      collectGoRouteOutputs(collections([output(), output()]))
-    ).toThrow('Duplicate Go output id');
+  });
+
+  it('collects Go route assets before the packager selects a runtime', async () => {
+    const route = output({ assets: { 'data/message.txt': assetPath } });
+    expect(await collect(collections([route]))).toEqual([route]);
+    expect(await calls()).toEqual([]);
   });
 
   it.each([
@@ -525,7 +588,8 @@ describe('hosted Go route outputs', () => {
     'user-server/nested',
     '.vc-config.json',
     '.VC-CONFIG.JSON',
-  ])('rejects unsafe or reserved asset destination %s', async (destination) => {
+  ])('rejects unsafe executable asset destination %s', async (destination) => {
+    await writePackager('exports.executable = true;');
     await expect(
       handle([output({ assets: { [destination]: assetPath } })])
     ).rejects.toThrow(/Go (asset destination|function asset destination)/);
@@ -534,30 +598,93 @@ describe('hosted Go route outputs', () => {
     });
   });
 
-  it('rejects overlapping asset destinations', async () => {
+  it.each([
+    ['data', 'data/file'],
+    ['data/file.txt', 'data/FILE.txt'],
+    ['DATA', 'data/file.txt'],
+    ['Data/first.txt', 'data/second.txt'],
+  ])(
+    'rejects conflicting executable asset destinations %s and %s',
+    async (first, second) => {
+      await writePackager('exports.executable = true;');
+      await expect(
+        handle([
+          output({ assets: { [first]: assetPath, [second]: assetPath } }),
+        ])
+      ).rejects.toThrow('Conflicting Go asset destinations');
+      await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    }
+  );
+
+  it('rejects a relative executable asset source', async () => {
+    await writePackager('exports.executable = true;');
     await expect(
-      handle([
-        output({
-          assets: {
-            data: assetPath,
-            'data-file': assetPath,
-            'data/file': assetPath,
-          },
-        }),
-      ])
-    ).rejects.toThrow('Conflicting Go asset destinations');
+      handle([output({ assets: { 'data/message.txt': 'relative' } })])
+    ).rejects.toThrow('requires an absolute source path');
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
   });
 
-  it.each([
-    { 'data/file.txt': 'data/FILE.txt' },
-    { DATA: 'data/file.txt' },
-    { 'Data/first.txt': 'data/second.txt' },
-  ])('rejects case-folded asset collisions', async (destinations) => {
-    const [first, second] = Object.entries(destinations)[0];
-    await expect(
-      handle([output({ assets: { [first]: assetPath, [second]: assetPath } })])
-    ).rejects.toThrow('Conflicting Go asset destinations');
-  });
+  it.each(['missing', 'directory'])(
+    'preserves the prior function and cleans staging when an executable asset is %s',
+    async (kind) => {
+      await handle([output()]);
+      const previousConfig = await readConfig();
+      await writePackager('exports.executable = true;');
+      const replacement = handle([
+        output({
+          assets: {
+            'data/message.txt': assetPath,
+            invalid: kind === 'missing' ? path.join(root, 'missing') : root,
+          },
+        }),
+      ]);
+      if (kind === 'missing') {
+        await expect(replacement).rejects.toMatchObject({ code: 'ENOENT' });
+      } else {
+        await expect(replacement).rejects.toThrow(
+          'Go asset is not a regular file: invalid'
+        );
+      }
+      expect(await readConfig()).toEqual(previousConfig);
+      expect(
+        await fs.readdir(path.join(vercelOutputDir, 'functions/api/hello.func'))
+      ).toEqual(['.vc-config.json']);
+      const entries = await fs.readdir(
+        path.join(vercelOutputDir, 'functions'),
+        { recursive: true }
+      );
+      expect(
+        entries.filter((entry) =>
+          path.basename(entry).startsWith('.go-function-')
+        )
+      ).toEqual([]);
+      expect(await calls()).toEqual([
+        { prepare: binaryPath, type: 'route' },
+        { close: true },
+        { prepare: binaryPath, type: 'route' },
+        { close: true },
+      ]);
+    }
+  );
+
+  it.each([false, true])(
+    'reports the actual route source for assets with src=%s',
+    async (src) => {
+      if (src) {
+        await fs.rm(path.join(projectDir, 'app'), { recursive: true });
+        await writeSource('/api/hello/route', true);
+      }
+      await expect(
+        handle([output({ assets: { 'data/message.txt': assetPath } })])
+      ).rejects.toThrow(
+        `Go function ${src ? 'src/' : ''}app/api/hello/route.go cannot include separate assets`
+      );
+    }
+  );
 
   it.each([
     '/../route',
@@ -566,24 +693,22 @@ describe('hosted Go route outputs', () => {
     '/api/../route',
   ])('rejects invalid source identity %s', async (sourcePage) => {
     await expect(handle([output({ sourcePage })])).rejects.toThrow(
-      /Go sourcePage/
+      /Invalid Go sourcePage|Go sourcePage must identify/
     );
   });
 
   it.each([
-    { basePath: '', reverse: false },
-    { basePath: '', reverse: true },
-    { basePath: '/base', reverse: false },
-    { basePath: '/base', reverse: true },
+    ['', false],
+    ['', true],
+    ['/base', false],
+    ['/base', true],
   ])(
-    'keeps the last Go output for root/index aliases with $basePath and reverse=$reverse',
-    async ({ basePath, reverse }) => {
+    'keeps the last Go output for root/index aliases with %j and reverse=%s',
+    async (basePath, reverse) => {
       await writeSource('/route');
       await writeSource('/index/route');
       const secondBinary = path.join(root, 'second-compiled-route');
-      const secondAsset = path.join(root, 'second-message.txt');
       await fs.writeFile(secondBinary, 'second compiled application');
-      await fs.writeFile(secondAsset, 'second handler asset');
       const rootPath = basePath || '/';
       const indexPath = `${basePath}/index`;
       const pathnames = reverse ? [indexPath, rootPath] : [rootPath, indexPath];
@@ -594,164 +719,111 @@ describe('hosted Go route outputs', () => {
             pathname,
             sourcePage: pathname === rootPath ? '/route' : '/index/route',
             filePath: index === 0 ? binaryPath : secondBinary,
-            assets:
-              index === 0
-                ? { 'data/message.txt': assetPath }
-                : { 'second-message.txt': secondAsset },
             config: { maxDuration: index === 0 ? 10 : 20 },
           })
         ),
         { basePath }
       );
-      const functionName = `${basePath.slice(1)}${basePath ? '/' : ''}index`;
+      const functionName = basePath ? `${basePath.slice(1)}/index` : 'index';
       const functionDir = path.join(
         vercelOutputDir,
         'functions',
         `${functionName}.func`
       );
-      expect(
-        await fs.readFile(path.join(functionDir, 'user-server'), 'utf8')
-      ).toBe('second compiled application');
-      expect(
-        await fs.readFile(path.join(functionDir, 'second-message.txt'), 'utf8')
-      ).toBe('second handler asset');
-      await expect(
-        fs.stat(path.join(functionDir, 'data/message.txt'))
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-      expect(await readConfig(functionName)).toMatchObject({ maxDuration: 20 });
+      expect(await fs.readdir(functionDir)).toEqual(['.vc-config.json']);
+      expect(await readConfig(functionName)).toMatchObject({
+        handler: imageHandler('second compiled application'),
+        maxDuration: 20,
+      });
     }
   );
 
   it('rejects case-folded pathname collisions and preserves an existing non-Go function', async () => {
+    await writeSource('/api/Hello/route');
     await expect(
       handle([
-        output({ pathname: '/API/hello' }),
-        output({ id: 'other', pathname: '/api/hello' }),
-      ])
-    ).rejects.toThrow('Conflicting Go function output');
-    const existing = path.join(vercelOutputDir, 'functions/api/hello.func');
-    await fs.mkdir(existing, { recursive: true });
-    await fs.writeFile(path.join(existing, 'node.js'), 'node output');
-    await expect(handle([output()])).rejects.toMatchObject({ code: 'EEXIST' });
-    expect(await fs.readFile(path.join(existing, 'node.js'), 'utf8')).toBe(
-      'node output'
-    );
-  });
-
-  it('replaces prior Go functions on reruns and removes stale assets', async () => {
-    await handle([output()]);
-    await fs.writeFile(binaryPath, 'updated precompiled application');
-    const nextAsset = path.join(root, 'next-message.txt');
-    await fs.writeFile(nextAsset, 'updated asset');
-    await handle([
-      output({
-        assets: { 'next-message.txt': nextAsset },
-        config: { maxDuration: 20 },
-      }),
-    ]);
-    const functionDir = path.join(vercelOutputDir, 'functions/api/hello.func');
-    expect(
-      await fs.readFile(path.join(functionDir, 'user-server'), 'utf8')
-    ).toBe('updated precompiled application');
-    expect(
-      await fs.readFile(path.join(functionDir, 'next-message.txt'), 'utf8')
-    ).toBe('updated asset');
-    await expect(
-      fs.stat(path.join(functionDir, 'data/message.txt'))
-    ).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readConfig()).toMatchObject({
-      maxDuration: 20,
-      runtimeLanguage: 'go',
-    });
-  });
-
-  it('preserves a prior Go function when preparing its replacement fails', async () => {
-    await handle([output()]);
-    await expect(
-      handle([output({ assets: { missing: path.join(root, 'missing') } })])
-    ).rejects.toMatchObject({ code: 'ENOENT' });
-    const functionDir = path.join(vercelOutputDir, 'functions/api/hello.func');
-    expect(
-      await fs.readFile(path.join(functionDir, 'user-server'), 'utf8')
-    ).toBe('precompiled application');
-    expect(
-      await fs.readFile(path.join(functionDir, 'data/message.txt'), 'utf8')
-    ).toBe('hello asset');
-  });
-
-  it('rejects a symlink function output without writing into its target', async () => {
-    const target = path.join(root, 'unrelated-function');
-    await fs.mkdir(target);
-    await fs.writeFile(path.join(target, 'keep'), 'untouched');
-    const functionDir = path.join(vercelOutputDir, 'functions/api/hello.func');
-    await fs.mkdir(path.dirname(functionDir), { recursive: true });
-    await fs.symlink(target, functionDir, 'dir');
-    await expect(handle([output()])).rejects.toMatchObject({ code: 'EEXIST' });
-    expect(await fs.readdir(target)).toEqual(['keep']);
-    expect((await fs.lstat(functionDir)).isSymbolicLink()).toBe(true);
-  });
-
-  it('rejects a symlink parent directory without writing into its target', async () => {
-    const target = path.join(root, 'unrelated-directory');
-    await fs.mkdir(target);
-    const functionsDir = path.join(vercelOutputDir, 'functions');
-    await fs.mkdir(functionsDir, { recursive: true });
-    await fs.symlink(target, path.join(functionsDir, 'api'), 'dir');
-    await expect(handle([output()])).rejects.toMatchObject({ code: 'EEXIST' });
-    expect(await fs.readdir(target)).toEqual([]);
-  });
-
-  it('requires a compatible host module', async () => {
-    delete process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH;
-    await expect(handle([output()])).rejects.toThrow(
-      'hosted @vercel/next Go packager'
-    );
-    process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH = packagerPath;
-    await writePackager('exports.version = 2;');
-    await expect(handle([output()])).rejects.toThrow('protocol version 1');
-  });
-
-  it.each([
-    {
-      description: 'a missing user server',
-      mutation: "delete result.files['user-server'];",
-      error: 'Go packager must provide executable and user-server files',
-    },
-    {
-      description: 'a relative executable path',
-      mutation: "result.files.executable.fsPath = 'relative-proxy';",
-      error: 'Go packager files must have absolute paths and mode 0755',
-    },
-    {
-      description: 'non-executable server permissions',
-      mutation: "result.files['user-server'].mode = 0o644;",
-      error: 'Go packager files must have absolute paths and mode 0755',
-    },
-  ])('rejects host files with $description', async ({ mutation, error }) => {
-    await writePackager(`const prepare = exports.prepareGoFunction;
-      exports.prepareGoFunction = async (options) => {
-        const result = await prepare(options); ${mutation} return result;
-      };`);
-    await expect(handle([output()])).rejects.toThrow(error);
-    await expect(
-      fs.stat(path.join(vercelOutputDir, 'functions/api/hello.func'))
-    ).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
-  it('cleans up staged files when a required asset is missing', async () => {
-    await expect(
-      handle([
+        output(),
         output({
-          assets: {
-            'data/message.txt': assetPath,
-            missing: path.join(root, 'missing'),
-          },
+          id: 'app/api/Hello/route',
+          pathname: '/api/Hello',
+          sourcePage: '/api/Hello/route',
         }),
       ])
-    ).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(
-      fs.stat(path.join(vercelOutputDir, 'functions/api/hello.func'))
-    ).rejects.toMatchObject({ code: 'ENOENT' });
+    ).rejects.toThrow('Conflicting Go function output');
+    const existingDir = path.join(vercelOutputDir, 'functions/api/hello.func');
+    await fs.mkdir(existingDir, { recursive: true });
+    await fs.writeFile(path.join(existingDir, 'keep.txt'), 'node function');
+    await expect(handle([output()])).rejects.toThrow(
+      'Refusing to replace a non-Go function output'
+    );
+    expect(await fs.readFile(path.join(existingDir, 'keep.txt'), 'utf8')).toBe(
+      'node function'
+    );
+  });
+
+  it.each(['container', 'executable'])(
+    'replaces prior %s Go functions on reruns and removes stale files',
+    async (runtime) => {
+      await writePackager('', true);
+      await handle([output()]);
+      const functionDir = path.join(
+        vercelOutputDir,
+        'functions/api/hello.func'
+      );
+      if (runtime === 'executable') {
+        const previousConfig = await readConfig();
+        await fs.writeFile(
+          path.join(functionDir, '.vc-config.json'),
+          JSON.stringify({
+            ...previousConfig,
+            runtime: 'executable',
+            handler: 'executable',
+          })
+        );
+        await fs.writeFile(
+          path.join(functionDir, 'executable'),
+          'old launcher'
+        );
+        await fs.writeFile(path.join(functionDir, 'user-server'), 'old server');
+      }
+      await fs.writeFile(path.join(functionDir, 'stale.txt'), 'old asset');
+      await fs.writeFile(binaryPath, 'updated precompiled application');
+      await writePackager();
+      await handle([
+        output({
+          config: { maxDuration: 20 },
+        }),
+      ]);
+      expect(await fs.readdir(functionDir)).toEqual(['.vc-config.json']);
+      expect(await readConfig()).toMatchObject({
+        runtime: 'container',
+        handler: imageHandler('updated precompiled application'),
+        maxDuration: 20,
+        runtimeLanguage: 'go',
+      });
+      expect(await calls()).toEqual([
+        { prepare: binaryPath, type: 'route' },
+        { close: true },
+        { prepare: binaryPath, type: 'route' },
+        { close: true },
+      ]);
+    }
+  );
+
+  it('preserves a prior Go function and cleans staging when layout assembly fails', async () => {
+    await handle([output()]);
+    const previousConfig = await readConfig();
+    const missingLayout = path.join(root, 'missing-layout');
+    await writePackager(
+      `exports.prepareGoFunction = async ({ userServerPath, type }) => {
+        await record({ prepare: userServerPath, type });
+        return { handler: 'sha256:broken', image: { type: 'oci-layout', directory: ${JSON.stringify(missingLayout)} } };
+      };`
+    );
+    await expect(handle([output()])).rejects.toMatchObject({ code: 'ENOENT' });
+    const functionDir = path.join(vercelOutputDir, 'functions/api/hello.func');
+    expect(await readConfig()).toEqual(previousConfig);
+    expect(await fs.readdir(functionDir)).toEqual(['.vc-config.json']);
     const entries = await fs.readdir(path.join(vercelOutputDir, 'functions'), {
       recursive: true,
     });
@@ -760,5 +832,552 @@ describe('hosted Go route outputs', () => {
         path.basename(entry).startsWith('.go-function-')
       )
     ).toEqual([]);
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+    ]);
   });
+
+  it('rejects a symlink function output without writing into its target', async () => {
+    const targetDir = path.join(root, 'outside');
+    await fs.mkdir(targetDir);
+    await fs.mkdir(path.join(vercelOutputDir, 'functions/api'), {
+      recursive: true,
+    });
+    await fs.symlink(
+      targetDir,
+      path.join(vercelOutputDir, 'functions/api/hello.func')
+    );
+    await expect(handle([output()])).rejects.toThrow(
+      'Refusing to replace a non-Go function output'
+    );
+    expect(await fs.readdir(targetDir)).toEqual([]);
+  });
+
+  it('rejects a symlink parent directory without writing into its target', async () => {
+    const targetDir = path.join(root, 'outside-parent');
+    await fs.mkdir(targetDir);
+    await fs.mkdir(path.join(vercelOutputDir, 'functions'), {
+      recursive: true,
+    });
+    await fs.symlink(targetDir, path.join(vercelOutputDir, 'functions/api'));
+    await expect(handle([output()])).rejects.toThrow(
+      'Refusing to replace a non-Go function output'
+    );
+    expect(await fs.readdir(targetDir)).toEqual([]);
+  });
+
+  it('requires a compatible host module', async () => {
+    delete process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH;
+    await expect(handle([output()])).rejects.toThrow(
+      'hosted @vercel/next Go packager'
+    );
+    process.env.NEXT_ADAPTER_VERCEL_GO_PACKAGER_PATH = packagerPath;
+    await writePackager('exports.version = 1;');
+    await expect(handle([output()])).rejects.toThrow('protocol version 2');
+    expect(await calls()).toEqual([]);
+  });
+
+  it.each([
+    'null',
+    '[]',
+    '{}',
+    '{ handler: null }',
+    '{ handler: 123 }',
+    "{ handler: '' }",
+    "{ handler: 'image', extra: true }",
+  ])('rejects an invalid container response: %s', async (response) => {
+    await writePackager(`exports.prepareGoFunction = () => (${response});`);
+    await expect(handle([output()])).rejects.toThrow(
+      'Go packager must return a container image handler and optional image'
+    );
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(await calls()).toEqual([{ close: true }]);
+  });
+
+  it.each([
+    'null',
+    '{}',
+    '[]',
+    "{ executable: { fsPath: '/proxy', mode: 0o755 } }",
+    "{ executable: { fsPath: '/proxy', mode: 0o755 }, extra: { fsPath: '/server', mode: 0o755 } }",
+    "{ executable: { fsPath: '/proxy', mode: 0o755 }, 'user-server': { fsPath: '/server', mode: 0o755 }, extra: {} }",
+    "{ executable: null, 'user-server': { fsPath: '/server', mode: 0o755 } }",
+    "{ executable: { fsPath: 'relative', mode: 0o755 }, 'user-server': { fsPath: '/server', mode: 0o755 } }",
+    "{ executable: { fsPath: '/proxy', mode: 0o755 }, 'user-server': { fsPath: 'relative', mode: 0o755 } }",
+    "{ executable: { fsPath: '/proxy', mode: 0o644 }, 'user-server': { fsPath: '/server', mode: 0o755 } }",
+    "{ executable: { fsPath: '/proxy', mode: 0o755 }, 'user-server': { fsPath: '/server', mode: 0o644 } }",
+    "{ executable: { fsPath: '/proxy', mode: 0o755, extra: true }, 'user-server': { fsPath: '/server', mode: 0o755 } }",
+  ])('rejects invalid executable files: %s', async (files) => {
+    await writePackager(
+      `exports.prepareGoFunction = () => ({ files: ${files} });`
+    );
+    await expect(handle([output()])).rejects.toThrow(
+      'Go packager must provide executable and user-server files'
+    );
+    expect(await calls()).toEqual([{ close: true }]);
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it.each(['handler', 'image', 'extra'])(
+    'rejects an executable response with an extra %s key',
+    async (key) => {
+      await writePackager(`exports.executable = true;
+        const prepare = exports.prepareGoFunction;
+        exports.prepareGoFunction = async (options) => ({ ...await prepare(options), [${JSON.stringify(key)}]: 'unexpected' });`);
+      await expect(handle([output()])).rejects.toThrow(
+        'Go packager must provide executable and user-server files'
+      );
+      expect(await calls()).toEqual([
+        { prepare: binaryPath, type: 'route' },
+        { close: true },
+      ]);
+      await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    }
+  );
+
+  it('writes an executable route with assets when the packager selects files', async () => {
+    await writePackager('exports.executable = true;');
+    await fs.chmod(assetPath, 0o640);
+    await handle([output({ assets: { 'data/message.txt': assetPath } })]);
+    expect(await readConfig()).toMatchObject({
+      runtime: 'executable',
+      handler: 'executable',
+      runtimeLanguage: 'go',
+    });
+    const functionDir = path.join(vercelOutputDir, 'functions/api/hello.func');
+    expect((await fs.readdir(functionDir)).sort()).toEqual([
+      '.vc-config.json',
+      'data',
+      'executable',
+      'user-server',
+    ]);
+    expect(
+      await fs.readFile(path.join(functionDir, 'data/message.txt'), 'utf8')
+    ).toBe('hello asset');
+    expect(
+      (await fs.stat(path.join(functionDir, 'data/message.txt'))).mode & 0o777
+    ).toBe(0o640);
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+    ]);
+  });
+
+  it('rejects middleware assets when the packager selects a container', async () => {
+    await fs.writeFile(path.join(projectDir, 'proxy.go'), 'package main');
+    await writePackager('exports.container = true;');
+    const middleware: GoMiddlewareOutput = {
+      ...output(),
+      type: AdapterOutputType.MIDDLEWARE,
+      id: '/_middleware',
+      pathname: '/_middleware',
+      sourcePage: '/proxy',
+      assets: { 'data/message.txt': assetPath },
+      config: { matchers: [] },
+    };
+    await expect(
+      handleGoOutputs([middleware], {
+        projectDir,
+        vercelOutputDir,
+        nextVersion: '16.5.0',
+        config: {},
+      })
+    ).rejects.toThrow(
+      /proxy.go cannot include separate assets because it runs as a container image.*go:embed/
+    );
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'middleware' },
+      { close: true },
+    ]);
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it.each([false, true])(
+    'prepares mixed container and executable outputs before writing, with container assets=%s',
+    async (withAssets) => {
+      await fs.writeFile(path.join(projectDir, 'proxy.go'), 'package main');
+      const middleware: GoMiddlewareOutput = {
+        ...output(),
+        type: AdapterOutputType.MIDDLEWARE,
+        id: '/_middleware',
+        pathname: '/_middleware',
+        sourcePage: '/proxy',
+        config: { matchers: [] },
+      };
+      const result = handleGoOutputs(
+        [
+          middleware,
+          output({
+            assets: withAssets ? { 'data/message.txt': assetPath } : {},
+          }),
+        ],
+        {
+          projectDir,
+          vercelOutputDir,
+          nextVersion: '16.5.0',
+          config: {},
+        }
+      );
+      if (withAssets) {
+        await expect(result).rejects.toThrow(
+          /cannot include separate assets.*go:embed/
+        );
+        await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      } else {
+        await result;
+        expect(await readConfig()).toMatchObject({ runtime: 'container' });
+        expect(await readConfig('_middleware')).toMatchObject({
+          runtime: 'executable',
+          handler: 'executable',
+        });
+        expect(
+          (
+            await fs.readdir(
+              path.join(vercelOutputDir, 'functions/_middleware.func')
+            )
+          ).sort()
+        ).toEqual(['.vc-config.json', 'executable', 'user-server']);
+      }
+      const events = await calls();
+      expect(events.slice(0, -1)).toEqual(
+        expect.arrayContaining([
+          { prepare: binaryPath, type: 'middleware' },
+          { prepare: binaryPath, type: 'route' },
+        ])
+      );
+      expect(events).toHaveLength(3);
+      expect(events.at(-1)).toEqual({ close: true });
+    }
+  );
+
+  it.each([
+    'null',
+    '[]',
+    '{}',
+    "{ type: 'registry', directory: '/layout' }",
+    "{ type: 'oci-layout' }",
+    "{ type: 'oci-layout', directory: 42 }",
+    "{ type: 'oci-layout', directory: '' }",
+    "{ type: 'oci-layout', directory: 'relative/layout' }",
+    "{ type: 'oci-layout', directory: '/layout', files: {} }",
+  ])('rejects an invalid OCI layout response: %s', async (image) => {
+    await writePackager(
+      `exports.prepareGoFunction = () => ({ handler: 'sha256:abc', image: ${image} });`
+    );
+    await expect(handle([output()])).rejects.toThrow(
+      'Go packager image must be an OCI layout with an absolute directory'
+    );
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(await calls()).toEqual([{ close: true }]);
+  });
+
+  it.each(['null', 'true', "'close'"])(
+    'rejects a non-function close hook: %s',
+    async (close) => {
+      await writePackager(`exports.close = ${close};`);
+      await expect(handle([output()])).rejects.toThrow('protocol version 2');
+      expect(await calls()).toEqual([]);
+    }
+  );
+
+  it('accepts a packager without a close hook', async () => {
+    await writePackager('delete exports.close;');
+    await handle([output()]);
+    expect(await readConfig()).toMatchObject({ runtime: 'container' });
+    expect(await calls()).toEqual([{ prepare: binaryPath, type: 'route' }]);
+  });
+
+  it('calls close after writing the function', async () => {
+    const configPath = path.join(
+      vercelOutputDir,
+      'functions/api/hello.func/.vc-config.json'
+    );
+    await writePackager(`const close = exports.close;
+      exports.close = async () => {
+        const config = JSON.parse(await fs.readFile(${JSON.stringify(configPath)}, 'utf8'));
+        if (config.runtime !== 'container') throw new Error('Function was not written before close');
+        await close();
+      };`);
+    await handle([output()]);
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+    ]);
+  });
+
+  it('calls close when build configuration is invalid', async () => {
+    process.env.NEXT_ADAPTER_VERCEL_CONFIG = '{';
+    await expect(handle([output()])).rejects.toThrow();
+    expect(await calls()).toEqual([{ close: true }]);
+  });
+
+  it('preserves the original packaging error when close also fails', async () => {
+    await writePackager(`
+      exports.packagingError = new Error('image build failed');
+      exports.prepareGoFunction = () => { throw exports.packagingError; };
+      const close = exports.close;
+      exports.close = async () => { await close(); throw new Error('cleanup failed'); };
+    `);
+    const packager = require(packagerPath);
+    await expect(handle([output()])).rejects.toBe(packager.packagingError);
+    expect(await calls()).toEqual([{ close: true }]);
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('reports a close error when packaging succeeds', async () => {
+    await writePackager(`
+      exports.closeError = new Error('cleanup failed');
+      const close = exports.close;
+      exports.close = async () => { await close(); throw exports.closeError; };
+    `);
+    const packager = require(packagerPath);
+    await expect(handle([output()])).rejects.toBe(packager.closeError);
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+    ]);
+    expect(await readConfig()).toMatchObject({ runtime: 'container' });
+  });
+
+  it('prepares images concurrently before writing any functions', async () => {
+    const functionsDir = path.join(vercelOutputDir, 'functions');
+    await writePackager(`
+      const prepare = exports.prepareGoFunction;
+      let count = 0;
+      let release;
+      const bothStarted = new Promise((resolve) => { release = resolve; });
+      exports.prepareGoFunction = async (options) => {
+        if (++count === 2) release();
+        await bothStarted;
+        try {
+          await fs.stat(${JSON.stringify(functionsDir)});
+          throw new Error('Functions were written before all images were prepared');
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+        return prepare(options);
+      };
+    `);
+    await handle([output(), output({ id: 'other', pathname: '/api/other' })]);
+    expect(await readConfig('api/hello')).toMatchObject({
+      runtime: 'container',
+    });
+    expect(await readConfig('api/other')).toMatchObject({
+      runtime: 'container',
+    });
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'route' },
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+    ]);
+  });
+
+  it('waits for pending image builds before closing after a failure', async () => {
+    const secondBinaryPath = path.join(root, 'other-binary');
+    await fs.writeFile(secondBinaryPath, 'other application');
+    await writePackager(`
+      const prepare = exports.prepareGoFunction;
+      let started;
+      exports.started = new Promise((resolve) => { started = resolve; });
+      const pending = new Promise((resolve) => { exports.finish = resolve; });
+      exports.prepareGoFunction = async (options) => {
+        if (options.userServerPath === ${JSON.stringify(binaryPath)}) {
+          throw new Error('first image failed');
+        }
+        started();
+        await pending;
+        return prepare(options);
+      };
+    `);
+    const packager = require(packagerPath);
+    const close = vi.spyOn(packager, 'close');
+    const result = handle([
+      output(),
+      output({
+        id: 'other',
+        pathname: '/api/other',
+        filePath: secondBinaryPath,
+      }),
+    ]).catch((error: unknown) => error);
+    try {
+      await packager.started;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(close).not.toHaveBeenCalled();
+      await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      packager.finish();
+    }
+    expect(await result).toMatchObject({ message: 'first image failed' });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(await calls()).toEqual([
+      { prepare: secondBinaryPath, type: 'route' },
+      { close: true },
+    ]);
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('rejects container assets after packaging with no functions written', async () => {
+    await expect(
+      handle([
+        output(),
+        output({
+          id: 'with-assets',
+          pathname: '/api/assets',
+          assets: { 'data/message.txt': assetPath },
+        }),
+      ])
+    ).rejects.toThrow(/cannot include separate assets.*go:embed/);
+    expect(await calls()).toEqual([
+      { prepare: binaryPath, type: 'route' },
+      { prepare: binaryPath, type: 'route' },
+      { close: true },
+    ]);
+    await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('copies OCI layouts into each function and preserves the staged layouts', async () => {
+    await writePackager('', true);
+    const secondBinaryPath = path.join(root, 'other-binary');
+    await fs.writeFile(secondBinaryPath, 'other application');
+    await handle([
+      output(),
+      output({ id: 'shared', pathname: '/api/shared' }),
+      output({
+        id: 'other',
+        pathname: '/api/other',
+        filePath: secondBinaryPath,
+      }),
+    ]);
+    for (const [route, binary] of [
+      ['api/hello', 'precompiled application'],
+      ['api/shared', 'precompiled application'],
+      ['api/other', 'other application'],
+    ]) {
+      const functionDir = path.join(
+        vercelOutputDir,
+        'functions',
+        `${route}.func`
+      );
+      const digest = imageDigest(binary).slice('sha256:'.length);
+      const blob = path.join('blobs', 'sha256', digest);
+      expect(await readConfig(route)).toMatchObject({
+        runtime: 'container',
+        handler: imageDigest(binary),
+        image: { type: 'oci-layout', path: 'image' },
+      });
+      expect((await fs.readdir(functionDir)).sort()).toEqual([
+        '.vc-config.json',
+        'image',
+      ]);
+      for (const file of ['oci-layout', 'index.json', blob]) {
+        expect(
+          await fs.readFile(path.join(functionDir, 'image', file))
+        ).toEqual(await fs.readFile(path.join(layoutDir, digest, file)));
+      }
+    }
+    const digest = imageDigest('precompiled application').slice(
+      'sha256:'.length
+    );
+    const blob = path.join('blobs', 'sha256', digest);
+    await fs.writeFile(
+      path.join(vercelOutputDir, 'functions/api/hello.func/image', blob),
+      'changed copy'
+    );
+    expect(
+      await fs.readFile(
+        path.join(vercelOutputDir, 'functions/api/shared.func/image', blob),
+        'utf8'
+      )
+    ).toBe('precompiled application');
+    expect(await fs.readFile(path.join(layoutDir, digest, blob), 'utf8')).toBe(
+      'precompiled application'
+    );
+    const events = await calls();
+    expect(
+      events.slice(0, -1).filter((event) => event.prepare === binaryPath)
+    ).toHaveLength(2);
+    expect(events.slice(0, -1)).toContainEqual({
+      prepare: secondBinaryPath,
+      type: 'route',
+    });
+    expect(events).toHaveLength(4);
+    expect(events.at(-1)).toEqual({ close: true });
+  });
+
+  it.each([false, true])(
+    'writes nothing when the second image fails, with existing output=%s',
+    async (existing) => {
+      const functionsDir = path.join(vercelOutputDir, 'functions');
+      let previousConfig: unknown;
+      let previousEntries: string[] | undefined;
+      if (existing) {
+        await handle([output()]);
+        previousConfig = await readConfig();
+        await fs.writeFile(
+          path.join(functionsDir, 'api/hello.func/keep'),
+          'untouched'
+        );
+        previousEntries = await fs.readdir(functionsDir, { recursive: true });
+        await fs.writeFile(packagerCalls, '');
+      }
+      await fs.writeFile(binaryPath, 'updated application');
+      await writePackager(
+        `const prepare = exports.prepareGoFunction;
+        let count = 0;
+        exports.prepareGoFunction = async (options) => {
+          const result = await prepare(options);
+          if (++count === 2) throw new Error('second image failed');
+          return result;
+        };`,
+        true
+      );
+      await expect(
+        handle([output(), output({ id: 'other', pathname: '/api/other' })])
+      ).rejects.toThrow('second image failed');
+      if (existing) {
+        expect(await readConfig()).toEqual(previousConfig);
+        expect(
+          await fs.readFile(
+            path.join(functionsDir, 'api/hello.func/keep'),
+            'utf8'
+          )
+        ).toBe('untouched');
+        expect(await fs.readdir(functionsDir, { recursive: true })).toEqual(
+          previousEntries
+        );
+      } else {
+        await expect(fs.stat(vercelOutputDir)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      }
+      expect(await calls()).toEqual([
+        { prepare: binaryPath, type: 'route' },
+        { prepare: binaryPath, type: 'route' },
+        { close: true },
+      ]);
+    }
+  );
 });

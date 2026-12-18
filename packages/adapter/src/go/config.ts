@@ -2,8 +2,44 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { NextAdapter } from 'next';
 import { PHASE_PRODUCTION_BUILD } from 'next/constants';
+import type { NextConfigComplete } from 'next/dist/server/config-shared';
 import { generateToolbarScript } from '../toolbar';
 import { injectDefaultTracing } from '../tracing';
+
+const MAX_HTML_LIMITED_BOTS_REGEX_BYTES = 5120;
+
+export function shouldEmitAfterCacheBypass(
+  config: NextConfigComplete,
+  { warnOnByteLimitExceeded = false } = {}
+) {
+  if (!config.cacheComponents) {
+    return false;
+  }
+
+  const byteLength = Buffer.byteLength(config.htmlLimitedBots, 'utf8');
+  if (byteLength <= MAX_HTML_LIMITED_BOTS_REGEX_BYTES) {
+    return true;
+  }
+  if (warnOnByteLimitExceeded) {
+    console.warn(
+      `The \`htmlLimitedBots\` regex in ${config.configFileName} is ${byteLength} UTF-8 bytes which exceeds the maximum of ${MAX_HTML_LIMITED_BOTS_REGEX_BYTES} bytes. ` +
+        `Some link previews may be missing a title or description. Please reduce the size of htmlLimitedBots and try deploying again.`
+    );
+  }
+  return false;
+}
+
+export function getCapabilities({
+  config,
+}: Parameters<NonNullable<NextAdapter['getCapabilities']>>[0]) {
+  return {
+    supportsHtmlLimitedBotPrerenders: shouldEmitAfterCacheBypass(config, {
+      warnOnByteLimitExceeded: true,
+    }),
+    supportsPrerenderMethodBypass: true,
+    minimalModeOnly: true,
+  };
+}
 
 export async function modifyConfig(
   config: Parameters<NonNullable<NextAdapter['modifyConfig']>>[0],

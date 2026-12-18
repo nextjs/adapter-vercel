@@ -14,7 +14,7 @@ async function tree(root) {
   async function walk(dir) {
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
       const file = path.join(dir, entry.name);
-      const name = path.relative(root, file);
+      const name = path.relative(root, file).split(path.sep).join('/');
       if (entry.isSymbolicLink())
         result[name] = { symlink: await fs.readlink(file) };
       else if (entry.isDirectory()) await walk(file);
@@ -30,9 +30,42 @@ async function tree(root) {
   return result;
 }
 
+function cloneConfigForHook(config) {
+  return {
+    ...config,
+    experimental: config.experimental
+      ? { ...config.experimental }
+      : config.experimental,
+    ...(Array.isArray(config.instrumentationClientInject)
+      ? { instrumentationClientInject: [...config.instrumentationClientInject] }
+      : {}),
+    ...(Array.isArray(config.instrumentationInject)
+      ? { instrumentationInject: [...config.instrumentationInject] }
+      : {}),
+  };
+}
+
 module.exports = {
   name: 'JavaScript/Go differential adapter',
-  modifyConfig: go.modifyConfig,
+  getCapabilities(ctx) {
+    const expected = loadReferenceAdapter().getCapabilities({
+      config: cloneConfigForHook(ctx.config),
+    });
+    const actual = go.getCapabilities({
+      config: cloneConfigForHook(ctx.config),
+    });
+    assert.deepEqual(actual, expected);
+    return actual;
+  },
+  async modifyConfig(config, ctx) {
+    const expected = await loadReferenceAdapter().modifyConfig(
+      cloneConfigForHook(config),
+      ctx
+    );
+    const actual = await go.modifyConfig(cloneConfigForHook(config), ctx);
+    assert.deepEqual(actual, expected);
+    return actual;
+  },
   async onBuildComplete(ctx) {
     const snapshot = JSON.parse(JSON.stringify(ctx));
     await loadReferenceAdapter().onBuildComplete(ctx);
