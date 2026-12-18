@@ -1,15 +1,80 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import fse from 'fs-extra';
 import type { AdapterOutput } from 'next';
 import { AdapterOutputType } from 'next/constants';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type FuncOutputs,
+  getSourceFilePathFromPage,
   handleNodeOutputs,
   handlePrerenderOutputs,
   handleStaticOutputs,
 } from './outputs';
+
+describe('getSourceFilePathFromPage', () => {
+  let projectDir: string;
+
+  beforeEach(async () => {
+    projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-source-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(projectDir, { recursive: true, force: true });
+  });
+
+  it('treats a generated route below a metadata file as unresolved', async () => {
+    await fs.mkdir(path.join(projectDir, 'app'));
+    await fs.writeFile(path.join(projectDir, 'app', 'favicon.ico'), '');
+
+    await expect(
+      getSourceFilePathFromPage({
+        workPath: projectDir,
+        page: '/favicon.ico/route',
+        usesSrcDir: false,
+      })
+    ).resolves.toBe('');
+  });
+
+  it('still resolves an App Router directory entry', async () => {
+    const source = path.join('app', 'example', 'route.js');
+    await fs.mkdir(path.dirname(path.join(projectDir, source)), {
+      recursive: true,
+    });
+    await fs.writeFile(path.join(projectDir, source), '');
+
+    await expect(
+      getSourceFilePathFromPage({
+        workPath: projectDir,
+        page: '/example',
+        usesSrcDir: false,
+        allowExtensionless: false,
+      })
+    ).resolves.toBe(source);
+  });
+
+  it('propagates unexpected directory lookup errors', async () => {
+    const error = Object.assign(new Error('permission denied'), {
+      code: 'EACCES',
+    });
+    const lstat = vi.spyOn(fse, 'lstatSync').mockImplementationOnce(() => {
+      throw error;
+    });
+
+    try {
+      await expect(
+        getSourceFilePathFromPage({
+          workPath: projectDir,
+          page: '/example',
+          usesSrcDir: false,
+        })
+      ).rejects.toBe(error);
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+});
 
 describe('handleNodeOutputs automatic fetch instrumentation', () => {
   let projectDir: string;
