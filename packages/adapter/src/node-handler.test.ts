@@ -628,7 +628,39 @@ describe('node handler basePath without x-matched-path', () => {
     expect(invocation.entry).toBe('/page');
   });
 
-  it('resolves a localized function route to its unlocalized page', async () => {
+  it('does not resolve a function artifact to a co-bundled page named like it', async () => {
+    // Page /admin is emitted as artifact `${basePath}/admin`, which is also
+    // the name of the page served at `${basePath}${basePath}/admin`.
+    const invoke = await setupApp({
+      '/admin': '/admin/page',
+      [`${basePath}/admin`]: `${basePath}/admin/page`,
+    });
+    const invocation = await invoke({
+      url: `${basePath}/admin`,
+      matchedPath: '/admin',
+      functionRoute: `${basePath}/admin`,
+    });
+
+    expect(invocation.entry).toBe('/admin/page');
+  });
+
+  it('ignores a function route outside the basePath', async () => {
+    const invoke = await setupApp({
+      '/admin': '/admin/page',
+      '/other': '/other/page',
+    });
+    const invocation = await invoke({
+      url: `${basePath}/other`,
+      matchedPath: '/other',
+      functionRoute: '/admin',
+    });
+
+    expect(invocation.entry).toBe('/other/page');
+  });
+
+  it('does not strip a locale from the function route', async () => {
+    // A localized artifact name could equally be an unlocalized app route,
+    // so it must not be guessed into a different page.
     const invoke = await setupApp(
       { '/about': '/about/page', '/other': '/other/page' },
       { locales: ['en', 'de'] }
@@ -639,7 +671,7 @@ describe('node handler basePath without x-matched-path', () => {
       functionRoute: `${basePath}/de/about`,
     });
 
-    expect(invocation.entry).toBe('/about/page');
+    expect(invocation.entry).toBe('/other/page');
   });
 
   it('falls back to the matched pathname when the function route is unknown', async () => {

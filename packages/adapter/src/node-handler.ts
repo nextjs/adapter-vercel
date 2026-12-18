@@ -218,6 +218,30 @@ export const getHandlerSource = (ctx: {
               .replace(/\.rsc$/, '');
           }
 
+          // Function artifacts are named by their output pathname, which always
+          // carries the basePath. Map one to its page in exactly one way: trying
+          // the raw name too would let /docs/admin (page /admin) resolve to a
+          // co-bundled page literally named /docs/admin, running a handler the
+          // requested URL's middleware never covered.
+          function functionRouteToPage(
+            functionRoute: string | string[] | undefined
+          ): string | undefined {
+            if (typeof functionRoute !== 'string') return;
+            let pathname = functionRoute;
+            if (basePath) {
+              if (
+                pathname !== basePath &&
+                !pathname.startsWith(`${basePath}/`)
+              ) {
+                return;
+              }
+              pathname = pathname.slice(basePath.length) || '/';
+            }
+            if (!pathname.startsWith('/')) return;
+            pathname = stripPayloadSuffix(pathname);
+            return pathname === '/index' ? '/' : pathname;
+          }
+
           function matchUrlToPage(
             urlPathname: string,
             functionRoute: string | string[] | undefined
@@ -238,45 +262,29 @@ export const getHandlerSource = (ctx: {
 
             const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
 
-            if (
-              typeof functionRoute === 'string' &&
-              functionRoute.startsWith('/')
-            ) {
+            const page = functionRouteToPage(functionRoute);
+            if (page !== undefined) {
               // The proxy has already selected an eligible function. Use the
               // URL only to recover params for that route.
-              const artifactPath = stripBasePath(functionRoute);
-              let normalizedRoute = stripPayloadSuffix(artifactPath);
-              if (normalizedRoute === '/index') normalizedRoute = '/';
-              for (const page of [
-                functionRoute,
-                artifactPath,
-                normalizedRoute,
-                // A localized output (e.g. /en/about) is served by the
-                // unlocalized page.
-                normalizeLocalePath(normalizedRoute, i18n?.locales).pathname,
-              ]) {
-                const route = combinedRoutes.find(
-                  (route) => route.page === page
-                );
-                const appPage = inversedAppRoutesManifest[page];
-                // Reserved error pages can be absent from the routes manifest.
-                if (
-                  route ||
-                  appPage ||
-                  page === '/404' ||
-                  page === '/500' ||
-                  page === '/_error'
-                ) {
-                  return {
-                    matchedPathname: appPage || page,
-                    locale: normalizeResult.locale,
-                    matchedRoute: route,
-                    matches:
-                      route && page !== urlPathname
-                        ? urlPathname.match(route.namedRegex)
-                        : undefined,
-                  };
-                }
+              const route = combinedRoutes.find((route) => route.page === page);
+              const appPage = inversedAppRoutesManifest[page];
+              // Reserved error pages can be absent from the routes manifest.
+              if (
+                route ||
+                appPage ||
+                page === '/404' ||
+                page === '/500' ||
+                page === '/_error'
+              ) {
+                return {
+                  matchedPathname: appPage || page,
+                  locale: normalizeResult.locale,
+                  matchedRoute: route,
+                  matches:
+                    route && page !== urlPathname
+                      ? urlPathname.match(route.namedRegex)
+                      : undefined,
+                };
               }
               // An unrecognized route must not take the page down: fall back
               // to resolving the matched pathname, as when the header is absent.
