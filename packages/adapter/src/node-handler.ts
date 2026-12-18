@@ -205,13 +205,6 @@ export const getHandlerSource = (ctx: {
             routeKeys?: Record<string, string>;
           };
 
-          const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
-          const routesByPage = new Map(
-            combinedRoutes.map((route) => [route.page, route] as const)
-          );
-          // Next.js excludes reserved error pages from the routes manifest.
-          const errorPages = new Set(['/404', '/500', '/_error']);
-
           function stripBasePath(pathname: string): string {
             return basePath &&
               (pathname === basePath || pathname.startsWith(`${basePath}/`))
@@ -236,22 +229,25 @@ export const getHandlerSource = (ctx: {
                 matchedRoute?: MatchedRoute;
               }
             | undefined {
-            const { pathname, locale } = normalizeLocalePath(
-              stripPayloadSuffix(urlPathname),
+            // normalize first
+            urlPathname = stripPayloadSuffix(urlPathname);
+            const normalizeResult = normalizeLocalePath(
+              urlPathname,
               i18n?.locales
             );
-            urlPathname = pathname.replace(/\/$/, '') || '/';
+            urlPathname = normalizeResult.pathname;
+            urlPathname = urlPathname.replace(/\/$/, '') || '/';
+
+            const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
 
             if (functionRoute !== undefined) {
-              // This is reserved proxy metadata, not a client-supplied hint.
-              // The proxy has already selected an eligible function. Look up
-              // its route by name, not by testing the URL against other routes.
+              // The proxy has already selected an eligible function. Use the
+              // URL only to recover params for that route.
               if (
                 typeof functionRoute !== 'string' ||
                 !functionRoute.startsWith('/')
-              ) {
+              )
                 return;
-              }
               const artifactPath = stripBasePath(functionRoute);
               const normalizedRoute = stripPayloadSuffix(artifactPath);
               for (const page of [
@@ -259,12 +255,21 @@ export const getHandlerSource = (ctx: {
                 artifactPath,
                 normalizedRoute === '/index' ? '/' : normalizedRoute,
               ]) {
-                const route = routesByPage.get(page);
+                const route = combinedRoutes.find(
+                  (route) => route.page === page
+                );
                 const appPage = inversedAppRoutesManifest[page];
-                if (route || appPage || errorPages.has(page)) {
+                // Reserved error pages can be absent from the routes manifest.
+                if (
+                  route ||
+                  appPage ||
+                  page === '/404' ||
+                  page === '/500' ||
+                  page === '/_error'
+                ) {
                   return {
                     matchedPathname: appPage || page,
-                    locale,
+                    locale: normalizeResult.locale,
                     matchedRoute: route,
                     matches:
                       route && page !== urlPathname
@@ -276,17 +281,18 @@ export const getHandlerSource = (ctx: {
               return;
             }
 
-            // Direct invocations (such as queue callbacks) may bypass the
-            // proxy. Resolve their URL as before, without a second eligibility
-            // check for requests that the proxy already routed.
-            if (routesByPage.has(urlPathname)) {
-              return {
-                matchedPathname:
-                  inversedAppRoutesManifest[urlPathname] || urlPathname,
-                locale,
-              };
+            // attempt matching literal page first
+            for (const route of combinedRoutes) {
+              if (route.page === urlPathname) {
+                return {
+                  matchedPathname:
+                    inversedAppRoutesManifest[route.page] || route.page,
+                  locale: normalizeResult.locale,
+                };
+              }
             }
 
+            // Direct invocations can bypass the proxy and have no route header.
             for (const route of combinedRoutes) {
               const matches = urlPathname.match(route.namedRegex);
               if (
@@ -296,17 +302,18 @@ export const getHandlerSource = (ctx: {
                 return {
                   matchedPathname:
                     inversedAppRoutesManifest[route.page] || route.page,
-                  locale,
+                  locale: normalizeResult.locale,
                   matches,
                   matchedRoute: route,
                 };
               }
             }
 
+            // we should have matched above but if not return back
             return {
               matchedPathname:
                 inversedAppRoutesManifest[urlPathname] || urlPathname,
-              locale,
+              locale: normalizeResult.locale,
             };
           }
 
