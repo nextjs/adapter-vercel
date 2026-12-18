@@ -1,5 +1,11 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.50
+
+### Patch Changes
+
+- [#201](https://github.com/nextjs/adapter-vercel/pull/201) [`eb0f97b`](https://github.com/nextjs/adapter-vercel/commit/eb0f97b018b73ead8cad9c7fcccc3db2585aaad6) Thanks [@mischnic](https://github.com/mischnic)! - Fix compile-mode packaging for static metadata files such as `app/favicon.ico` by treating a source lookup through a non-directory as a missing source.
+
 ## 0.1.0-beta.49
 
 ### Patch Changes
