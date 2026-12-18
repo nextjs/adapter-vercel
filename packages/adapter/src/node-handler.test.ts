@@ -8,6 +8,7 @@ import { getHandlerSource } from './node-handler';
 const require = createRequire(import.meta.url);
 
 type Invocation = {
+  page: string;
   url: string;
   requestMeta: {
     initURL?: string;
@@ -19,7 +20,7 @@ type LauncherModule = (
   req: {
     url: string;
     method: string;
-    headers: Record<string, string>;
+    headers: Record<string, string | string[] | undefined>;
   },
   res: {
     statusCode: number;
@@ -57,10 +58,12 @@ describe('node handler route captures', () => {
     routePage,
     namedRegex,
     routeKeys,
+    catchAll = false,
   }: {
     routePage: string;
     namedRegex: string;
     routeKeys: Record<string, string>;
+    catchAll?: boolean;
   }) {
     const projectDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'adapter-node-handler-')
@@ -68,9 +71,7 @@ describe('node handler route captures', () => {
     projectDirs.push(projectDir);
 
     const distDir = path.join(projectDir, '.next');
-    await fs.mkdir(path.join(distDir, 'server', 'app', routePage), {
-      recursive: true,
-    });
+    await fs.mkdir(distDir);
     await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
       recursive: true,
     });
@@ -86,6 +87,9 @@ describe('node handler route captures', () => {
             namedRegex,
             routeKeys,
           },
+          ...(catchAll
+            ? [{ page: '/[...path]', namedRegex: '^/(?<nxtPpath>.+?)/?$' }]
+            : []),
         ],
       })
     );
@@ -93,16 +97,21 @@ describe('node handler route captures', () => {
       path.join(distDir, 'app-path-routes-manifest.json'),
       JSON.stringify({
         [`${routePage}/page`]: routePage,
+        ...(catchAll ? { '/[...path]/page': '/[...path]' } : {}),
       })
     );
-    await fs.writeFile(
-      path.join(distDir, 'server', 'app', routePage, 'page.js'),
-      `module.exports.handler = async (req, res, ctx) => {
-        res.statusCode = 200;
-        res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ url: req.url, requestMeta: ctx.requestMeta }));
-      };`
-    );
+    for (const route of [routePage, ...(catchAll ? ['/[...path]'] : [])]) {
+      const entryDir = path.join(distDir, 'server', 'app', route);
+      await fs.mkdir(entryDir, { recursive: true });
+      await fs.writeFile(
+        path.join(entryDir, 'page.js'),
+        `module.exports.handler = async (req, res, ctx) => {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ page: ${JSON.stringify(route)}, url: req.url, requestMeta: ctx.requestMeta }));
+        };`
+      );
+    }
     await fs.writeFile(
       path.join(projectDir, 'node_modules', 'next', 'package.json'),
       JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
@@ -117,20 +126,21 @@ describe('node handler route captures', () => {
       launcherPath,
       getHandlerSource({
         projectRelativeDistDir: '.next',
-        prerenderFallbackFalseMap: {},
         nextConfig: {},
       })
     );
 
     const launcher = require(launcherPath) as LauncherModule;
 
-    return async function invoke({
+    async function request({
       url,
       matchedPath,
+      functionRoute = routePage,
     }: {
       url: string;
       matchedPath: string;
-    }): Promise<Invocation> {
+      functionRoute?: string | string[];
+    }) {
       const response = {
         statusCode: 0,
         body: undefined as string | undefined,
@@ -150,19 +160,98 @@ describe('node handler route captures', () => {
           headers: {
             host: 'example.test',
             'x-matched-path': matchedPath,
+            'x-matched-function-route': functionRoute,
           },
         },
         response,
         {}
       );
 
-      expect(response.statusCode).toBe(200);
-      if (response.body === undefined) {
-        throw new Error('The page stub did not write a response body.');
-      }
-      return JSON.parse(response.body) as Invocation;
-    };
+      return response;
+    }
+
+    return Object.assign(
+      async (options: Parameters<typeof request>[0]): Promise<Invocation> => {
+        const response = await request(options);
+        expect(response.statusCode).toBe(200);
+        if (response.body === undefined) {
+          throw new Error('The page stub did not write a response body.');
+        }
+        return JSON.parse(response.body) as Invocation;
+      },
+      { request }
+    );
   }
+
+  function setupBlogRoutes() {
+    return setupRoute({
+      routePage: '/blog/[slug]',
+      namedRegex: '^/blog/(?<nxtPslug>[^/]+)/?$',
+      routeKeys: { nxtPslug: 'nxtPslug' },
+      catchAll: true,
+    });
+  }
+
+  it('uses the proxy-selected catch-all even when a more specific route matches the pathname', async () => {
+    const invoke = await setupBlogRoutes();
+
+    await expect(
+      invoke({
+        url: '/blog/other',
+        matchedPath: '/blog/other',
+        functionRoute: '/[...path]',
+      })
+    ).resolves.toMatchObject({
+      page: '/[...path]',
+      url: '/blog/other?nxtPpath=blog%2Fother',
+    });
+  });
+
+  it.each(['/blog/[slug]', '/blog/[slug].rsc'])(
+    'uses the concrete rewritten pathname to recover params for %s',
+    async (functionRoute) => {
+      const invoke = await setupBlogRoutes();
+
+      await expect(
+        invoke({
+          url: '/latest',
+          matchedPath: '/blog/hello.rsc',
+          functionRoute,
+        })
+      ).resolves.toMatchObject({
+        page: '/blog/[slug]',
+        url: '/latest?nxtPslug=hello',
+      });
+    }
+  );
+
+  it('preserves params supplied by the platform for a selected route template', async () => {
+    const invoke = await setupBlogRoutes();
+    const url = '/blog/hello?nxtPslug=hello';
+
+    await expect(
+      invoke({
+        url,
+        matchedPath: '/blog/[slug]',
+        functionRoute: '/blog/[slug]',
+      })
+    ).resolves.toMatchObject({ page: '/blog/[slug]', url });
+  });
+
+  it.each(['/unknown', ['/blog/[slug]', '/[...path]']])(
+    'does not guess a handler when the proxy route is invalid: %j',
+    async (functionRoute) => {
+      const invoke = await setupBlogRoutes();
+
+      await expect(
+        invoke.request({
+          url: '/blog/hello',
+          matchedPath: '/blog/hello',
+          functionRoute,
+        })
+      ).resolves.toMatchObject({ statusCode: 404 });
+    }
+  );
 
   function setupOptionalCatchallRoute() {
     return setupRoute({
@@ -372,7 +461,6 @@ describe('node handler proxy loading', () => {
       launcherPath,
       getHandlerSource({
         projectRelativeDistDir: '.next',
-        prerenderFallbackFalseMap: {},
         isMiddleware: true,
       })
     );
@@ -501,7 +589,6 @@ describe('node handler basePath without x-matched-path', () => {
       launcherPath,
       getHandlerSource({
         projectRelativeDistDir: '.next',
-        prerenderFallbackFalseMap: {},
         nextConfig: { basePath },
       })
     );
@@ -511,9 +598,11 @@ describe('node handler basePath without x-matched-path', () => {
     return async function invoke({
       url,
       matchedPath,
+      functionRoute,
     }: {
       url: string;
       matchedPath?: string;
+      functionRoute?: string;
     }): Promise<{ entry: string; url: string }> {
       const response = {
         statusCode: 0,
@@ -523,10 +612,11 @@ describe('node handler basePath without x-matched-path', () => {
           this.body = body;
         },
       };
-      const headers: Record<string, string> = { host: 'example.test' };
-      if (matchedPath !== undefined) {
-        headers['x-matched-path'] = matchedPath;
-      }
+      const headers = {
+        host: 'example.test',
+        'x-matched-path': matchedPath,
+        'x-matched-function-route': functionRoute,
+      };
 
       await launcher({ url, method: 'POST', headers }, response, {});
 
@@ -555,7 +645,31 @@ describe('node handler basePath without x-matched-path', () => {
     expect(invocation.entry).toBe('/page');
   });
 
-  it('keeps x-matched-path as the source of truth when present', async () => {
+  it('resolves a selected function route with a basePath prefix', async () => {
+    const invoke = await setupApp({ '/api/queue': '/api/queue/route' });
+
+    const invocation = await invoke({
+      url: `${basePath}/api/alias`,
+      matchedPath: '/api/queue',
+      functionRoute: `${basePath}/api/queue`,
+    });
+
+    expect(invocation.entry).toBe('/api/queue/route');
+  });
+
+  it('resolves the selected index function to the root page', async () => {
+    const invoke = await setupApp({ '/': '/page' });
+
+    const invocation = await invoke({
+      url: basePath,
+      matchedPath: '/',
+      functionRoute: `${basePath}/index`,
+    });
+
+    expect(invocation.entry).toBe('/page');
+  });
+
+  it('uses x-matched-path for lookup when the function route is absent', async () => {
     const invoke = await setupApp({
       '/api/queue': '/api/queue/route',
       [`${basePath}/api/queue`]: `${basePath}/api/queue/route`,

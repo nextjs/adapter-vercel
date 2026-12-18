@@ -137,7 +137,6 @@ describe('handleNodeOutputs automatic fetch instrumentation', () => {
         projectDir,
         nextVersion: '16.3.0-canary.96',
         isMiddleware,
-        prerenderFallbackFalseMap: {},
         vercelOutputDir,
       });
 
@@ -180,7 +179,6 @@ describe('handleNodeOutputs automatic fetch instrumentation', () => {
         repoRoot: projectDir,
         projectDir,
         nextVersion: '16.5.0',
-        prerenderFallbackFalseMap: {},
         vercelOutputDir,
         disableAutomaticFetchInstrumentation: injected,
       });
@@ -256,7 +254,6 @@ describe('handleNodeOutputs project env files', () => {
       projectDir,
       nextVersion: '16.3.0-canary.96',
       isMiddleware: false,
-      prerenderFallbackFalseMap: {},
       vercelOutputDir,
     });
 

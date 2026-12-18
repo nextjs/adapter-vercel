@@ -272,35 +272,6 @@ const myAdapter: NextAdapter = {
       config,
     });
 
-    const prerenderFallbackFalseMap: Record<string, string[]> = {};
-
-    for (const prerender of outputs.prerenders) {
-      if (
-        prerender.parentFallbackMode === false &&
-        !prerender.pathname.includes('_next/data') &&
-        !prerender.pathname.endsWith('.rsc')
-      ) {
-        const parentOutput = nodeOutputsParentMap.get(prerender.parentOutputId);
-
-        if (!parentOutput) {
-          throw new Error(
-            `Invariant: missing parent output ${
-              prerender.parentOutputId
-            } for prerender ${JSON.stringify(prerender)}`
-          );
-        }
-        const parentPage = parentOutput.pathname.substring(
-          config.basePath.length
-        );
-        let currentMap = prerenderFallbackFalseMap[parentPage];
-
-        if (!currentMap) {
-          currentMap = prerenderFallbackFalseMap[parentPage] = [];
-        }
-        currentMap.push(prerender.pathname.substring(config.basePath.length));
-      }
-    }
-
     // handle middleware function
     let middlewareRoutes: RouteWithSrc[] = [];
 
@@ -312,7 +283,6 @@ const myAdapter: NextAdapter = {
         projectDir,
         vercelOutputDir,
         nextVersion,
-        prerenderFallbackFalseMap,
         disableAutomaticFetchInstrumentation,
       });
     }
@@ -325,7 +295,6 @@ const myAdapter: NextAdapter = {
       projectDir,
       nextVersion,
       vercelOutputDir,
-      prerenderFallbackFalseMap,
       disableAutomaticFetchInstrumentation,
     });
 

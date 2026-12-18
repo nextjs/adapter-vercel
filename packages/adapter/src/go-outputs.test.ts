@@ -514,7 +514,6 @@ describe('hosted Go route outputs', () => {
         distDir: path.join(projectDir, '.next'),
         nextVersion: '16.5.0',
         vercelOutputDir,
-        prerenderFallbackFalseMap: {},
       });
       expect(routes).toEqual([
         expect.objectContaining({
