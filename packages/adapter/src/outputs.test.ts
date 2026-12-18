@@ -195,22 +195,6 @@ describe('handleNodeOutputs automatic fetch instrumentation', () => {
   });
 });
 
-describe('handleNodeOutputs project env files', () => {
-  let repoRoot: string;
-
-  beforeEach(async () => {
-    // Resolve symlinks (macOS /var -> /private/var) so paths returned by
-    // require.resolve share the repo root's prefix.
-    repoRoot = await fs.realpath(
-      await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-monorepo-'))
-    );
-  });
-
-  afterEach(async () => {
-    await fs.rm(repoRoot, { recursive: true, force: true });
-  });
-});
-
 const RSC_CONTENT_TYPE = 'text/x-component';
 const HTML_CONTENT_TYPE = 'text/html; charset=utf-8';
 
