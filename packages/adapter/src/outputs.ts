@@ -16,7 +16,6 @@ import type { NextjsParams } from './get-edge-function-source';
 import { getNextjsEdgeFunctionSource } from './get-edge-function-source';
 import { getHandlerSource } from './node-handler';
 import type { VercelConfig } from './types';
-import { sha256 } from './utils';
 
 /**
  * Type guard to check if a prerender fallback has a filePath.
@@ -323,7 +322,6 @@ type NodeFunctionConfig = Pick<
   filePathMap: Record<string, string>;
   useWebApi?: boolean;
   launcherType: 'Nodejs';
-  fileHashes?: Record<string, string>;
 };
 
 let hasWarnedAboutDotEnv = false;
@@ -427,12 +425,8 @@ async function writeDeterministicRoutesManifest(distDir: string) {
     distDir,
     'routes-manifest-deterministic.json'
   );
-  const manifestJson = JSON.stringify(manifest);
-  await fs.writeFile(outputManifestPath, manifestJson);
-  return {
-    routesManifestPath: outputManifestPath,
-    routesManifestHash: sha256(manifestJson),
-  };
+  await fs.writeFile(outputManifestPath, JSON.stringify(manifest));
+  return outputManifestPath;
 }
 
 async function getProjectEnvFiles(projectDir: string): Promise<string[]> {
@@ -528,8 +522,7 @@ export async function handleNodeOutputs(
     }
   }
 
-  const { routesManifestPath, routesManifestHash } =
-    await writeDeterministicRoutesManifest(distDir);
+  const routesManifestPath = await writeDeterministicRoutesManifest(distDir);
 
   const routesManifestRelativePath = path.posix.join(
     path.posix.relative(repoRoot, distDir),
@@ -538,19 +531,13 @@ export async function handleNodeOutputs(
   const envFiles = await getProjectEnvFiles(projectDir);
   const hasProjectEnvFiles = envFiles.length > 0;
   const envFilePathMap: Record<string, string> = {};
-  const envFileHashes: Record<string, string> = {};
   let nextEnvLoaderPathRelativeToProjectDir: string | undefined;
 
   for (const envFile of envFiles) {
-    // The hash must be keyed like the file map, or the file has no hash
-    // whenever the project is not at the repo root.
     const envFileKey = path.posix.join(handlerRelativeDir, envFile);
     envFilePathMap[envFileKey] = path.posix.relative(
       repoRoot,
       path.join(projectDir, envFile)
-    );
-    envFileHashes[envFileKey] = sha256(
-      await fs.readFile(path.join(projectDir, envFile))
     );
   }
 
@@ -565,9 +552,6 @@ export async function handleNodeOutputs(
     const nextEnvLoaderPath = resolveNextEnvLoaderPath(projectDir);
     envFilePathMap[path.posix.relative(repoRoot, nextEnvLoaderPath)] =
       path.posix.relative(repoRoot, nextEnvLoaderPath);
-    envFileHashes[path.posix.relative(repoRoot, nextEnvLoaderPath)] = sha256(
-      await fs.readFile(nextEnvLoaderPath)
-    );
     nextEnvLoaderPathRelativeToProjectDir = path.posix.relative(
       projectDir,
       nextEnvLoaderPath
@@ -584,7 +568,6 @@ export async function handleNodeOutputs(
     nextConfig: config,
     nextEnvLoaderPathRelativeToProjectDir,
   });
-  const handlerSourceHash = sha256(handlerSource);
   const handlerRelativePath = path.posix.join(
     handlerRelativeDir,
     '___next_launcher.cjs'
@@ -611,8 +594,6 @@ export async function handleNodeOutputs(
       );
 
       const files: Record<string, string> = {};
-      const filesHashes: Record<string, string> | undefined =
-        output.assetsHashes;
 
       for (const [relPath, fsPath] of Object.entries(output.assets)) {
         files[relPath] = relativeToRepoRoot(fsPath);
@@ -621,9 +602,6 @@ export async function handleNodeOutputs(
         path.posix.relative(repoRoot, output.filePath);
       if (hasProjectEnvFiles) {
         Object.assign(files, envFilePathMap);
-        if (filesHashes) {
-          Object.assign(filesHashes, envFileHashes);
-        }
       }
 
       // ensure 404 handler is included in function for rendering
@@ -636,18 +614,12 @@ export async function handleNodeOutputs(
             notFoundOutput.assets
           )) {
             files[relPath] = relativeToRepoRoot(fsPath);
-            if (filesHashes) {
-              filesHashes[relPath] = notFoundOutput.assetsHashes?.[relPath];
-            }
           }
           const relPath = path.posix.relative(
             repoRoot,
             notFoundOutput.filePath
           );
           files[relPath] = relPath;
-          if (filesHashes) {
-            filesHashes[relPath] = notFoundOutput.assetsHashes?.[relPath];
-          }
         }
       }
 
@@ -655,17 +627,11 @@ export async function handleNodeOutputs(
         repoRoot,
         routesManifestPath
       );
-      if (filesHashes) {
-        filesHashes[routesManifestRelativePath] = routesManifestHash;
-      }
 
       const handlerAbsolutePath = path.join(functionDir, handlerRelativePath);
       // creates functionDir as well
       await ensureDir(path.dirname(handlerAbsolutePath));
       await writeIfNotExists(handlerAbsolutePath, handlerSource);
-      if (filesHashes) {
-        filesHashes[handlerRelativePath] = handlerSourceHash;
-      }
 
       const operationType =
         output.type === AdapterOutputType.APP_PAGE ||
@@ -718,7 +684,6 @@ export async function handleNodeOutputs(
         // middleware handler always expects Request/Response interface
         useWebApi: isMiddleware,
         launcherType: 'Nodejs',
-        fileHashes: filesHashes,
       };
 
       await writeIfNotExists(
