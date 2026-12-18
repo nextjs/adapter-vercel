@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { Route, RouteWithSrc } from '@vercel/routing-utils';
 import type { NextAdapter } from 'next';
 import { PHASE_PRODUCTION_BUILD } from 'next/constants';
+import type { NextConfigComplete } from 'next/dist/server/config-shared';
 import { collectGoRouteOutputs, handleGoOutputs } from './go-outputs';
 import {
   type FuncOutputs,
@@ -28,8 +29,40 @@ import { defaultTracingWasInjected, injectDefaultTracing } from './tracing';
 import type { VercelConfig } from './types';
 import { escapeStringRegexp, getImagesConfig } from './utils';
 
+const MAX_HTML_LIMITED_BOTS_REGEX_BYTES = 5120;
+
+function shouldEmitAfterCacheBypass(
+  config: NextConfigComplete,
+  { warnOnByteLimitExceeded = false } = {}
+) {
+  if (!config.cacheComponents) {
+    return false;
+  }
+
+  const byteLength = Buffer.byteLength(config.htmlLimitedBots, 'utf8');
+  if (byteLength <= MAX_HTML_LIMITED_BOTS_REGEX_BYTES) {
+    return true;
+  }
+  if (warnOnByteLimitExceeded) {
+    console.warn(
+      `The \`htmlLimitedBots\` regex in ${config.configFileName} is ${byteLength} UTF-8 bytes which exceeds the maximum of ${MAX_HTML_LIMITED_BOTS_REGEX_BYTES} bytes. ` +
+        `Some link previews may be missing a title or description. Please reduce the size of htmlLimitedBots and try deploying again.`
+    );
+  }
+  return false;
+}
+
 const myAdapter: NextAdapter = {
   name: 'Vercel',
+  getCapabilities({ config }) {
+    return {
+      supportsHtmlLimitedBotPrerenders: shouldEmitAfterCacheBypass(config, {
+        warnOnByteLimitExceeded: true,
+      }),
+      supportsPrerenderMethodBypass: true,
+      minimalModeOnly: true,
+    };
+  },
   async modifyConfig(config, ctx) {
     if (ctx.phase === PHASE_PRODUCTION_BUILD && process.env.CI) {
       // A workaround to speedup Turbopack builds (particularly warm builds). Vercel build cache
@@ -129,8 +162,28 @@ const myAdapter: NextAdapter = {
     const shouldHandleMiddlewareDataResolving = routing.shouldNormalizeNextData;
 
     const i18nConfig = config.i18n;
+
     const vercelConfig: VercelConfig = {
       version: 3,
+      afterCacheBypass: shouldEmitAfterCacheBypass(config)
+        ? [
+            {
+              name: 'HTML Limited Bots',
+              hasAll: [
+                {
+                  type: 'request.header',
+                  key: 'user-agent',
+                  value: { re: config.htmlLimitedBots },
+                },
+                {
+                  type: 'cache.response.header',
+                  key: 'x-next-prelude-metadata',
+                  value: { eq: '0' },
+                },
+              ],
+            },
+          ]
+        : undefined,
       overrides: {},
       wildcard: i18nConfig?.domains
         ? i18nConfig.domains.map((item) => {
@@ -740,11 +793,7 @@ const myAdapter: NextAdapter = {
       ...(hasAppDir
         ? [
             {
-              src: path.posix.join(
-                '/',
-                config.basePath,
-                '/index(\\.action|\\.rsc)'
-              ),
+              src: path.posix.join('/', config.basePath, '/index\\.rsc'),
               dest: path.posix.join('/', config.basePath),
               continue: true,
             },

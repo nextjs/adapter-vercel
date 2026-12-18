@@ -1,14 +1,80 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import fse from 'fs-extra';
 import type { AdapterOutput } from 'next';
 import { AdapterOutputType } from 'next/constants';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type FuncOutputs,
+  getSourceFilePathFromPage,
   handleNodeOutputs,
   handlePrerenderOutputs,
+  handleStaticOutputs,
 } from './outputs';
+
+describe('getSourceFilePathFromPage', () => {
+  let projectDir: string;
+
+  beforeEach(async () => {
+    projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-source-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(projectDir, { recursive: true, force: true });
+  });
+
+  it('treats a generated route below a metadata file as unresolved', async () => {
+    await fs.mkdir(path.join(projectDir, 'app'));
+    await fs.writeFile(path.join(projectDir, 'app', 'favicon.ico'), '');
+
+    await expect(
+      getSourceFilePathFromPage({
+        workPath: projectDir,
+        page: '/favicon.ico/route',
+        usesSrcDir: false,
+      })
+    ).resolves.toBe('');
+  });
+
+  it('still resolves an App Router directory entry', async () => {
+    const source = path.join('app', 'example', 'route.js');
+    await fs.mkdir(path.dirname(path.join(projectDir, source)), {
+      recursive: true,
+    });
+    await fs.writeFile(path.join(projectDir, source), '');
+
+    await expect(
+      getSourceFilePathFromPage({
+        workPath: projectDir,
+        page: '/example',
+        usesSrcDir: false,
+        allowExtensionless: false,
+      })
+    ).resolves.toBe(source);
+  });
+
+  it('propagates unexpected directory lookup errors', async () => {
+    const error = Object.assign(new Error('permission denied'), {
+      code: 'EACCES',
+    });
+    const lstat = vi.spyOn(fse, 'lstatSync').mockImplementationOnce(() => {
+      throw error;
+    });
+
+    try {
+      await expect(
+        getSourceFilePathFromPage({
+          workPath: projectDir,
+          page: '/example',
+          usesSrcDir: false,
+        })
+      ).rejects.toBe(error);
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+});
 
 describe('handleNodeOutputs automatic fetch instrumentation', () => {
   let projectDir: string;
@@ -226,6 +292,184 @@ const HTML_CONTENT_TYPE = 'text/html; charset=utf-8';
 const POSTPONED_STATE =
   '46[["slug",["%%drp%%","d"]]][1,{"nav":"Doppelgänger"}]null';
 
+const cannotLink = (code: string) =>
+  Object.assign(new Error(`link failed with ${code}`), { code });
+
+async function isSameFile(a: string, b: string) {
+  return (await fs.stat(a)).ino === (await fs.stat(b)).ino;
+}
+
+describe('handleStaticOutputs', () => {
+  let projectDir: string;
+  let vercelOutputDir: string;
+
+  beforeEach(async () => {
+    projectDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adapter-static-'));
+    vercelOutputDir = path.join(projectDir, '.next/output');
+    // A build always has files here, and the handler adds one of its own.
+    await fs.mkdir(path.join(vercelOutputDir, 'static/_next/static'), {
+      recursive: true,
+    });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(projectDir, { recursive: true, force: true });
+  });
+
+  async function writeBuildFile(name: string, content: string) {
+    const filePath = path.join(projectDir, '.next', name);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, content);
+    return filePath;
+  }
+
+  function staticFile(
+    pathname: string,
+    filePath: string
+  ): AdapterOutput['STATIC_FILE'] {
+    return {
+      id: pathname,
+      type: AdapterOutputType.STATIC_FILE,
+      pathname,
+      filePath,
+    };
+  }
+
+  async function handle(outputs: Array<AdapterOutput['STATIC_FILE']>) {
+    await handleStaticOutputs(outputs, {
+      config: {},
+      vercelConfig: { version: 3, overrides: {} },
+      vercelOutputDir,
+    });
+  }
+
+  const inOutput = (name: string) => path.join(vercelOutputDir, 'static', name);
+
+  it('puts a static file into the output as the file the build wrote', async () => {
+    const filePath = await writeBuildFile(
+      'static/chunks/main.js',
+      'console.log("main")'
+    );
+
+    await handle([staticFile('/_next/static/chunks/main.js', filePath)]);
+
+    expect(
+      await isSameFile(inOutput('_next/static/chunks/main.js'), filePath)
+    ).toBe(true);
+  });
+
+  // Next.js 16.2 lists the default locale's error pages twice for an app with
+  // i18n, and the entries are handled at the same time.
+  it.each([2, 3])(
+    'accepts the same file for the same destination %i times',
+    async (times) => {
+      const filePath = await writeBuildFile(
+        'server/pages/en/404.html',
+        '<html>404</html>'
+      );
+
+      await handle(
+        Array.from({ length: times }, () => staticFile('/en/404', filePath))
+      );
+
+      expect(await isSameFile(inOutput('en/404.html'), filePath)).toBe(true);
+    }
+  );
+
+  it('accepts the same destination twice when files cannot be linked', async () => {
+    vi.spyOn(fs, 'link').mockRejectedValue(cannotLink('EPERM'));
+    const filePath = await writeBuildFile(
+      'server/pages/en/404.html',
+      '<html>404</html>'
+    );
+
+    await handle([
+      staticFile('/en/404', filePath),
+      staticFile('/en/404', filePath),
+    ]);
+
+    expect(await fs.readFile(inOutput('en/404.html'), 'utf8')).toBe(
+      '<html>404</html>'
+    );
+  });
+
+  // An app that uses both routers gets one placeholder file for the data route
+  // of every static page.
+  it('gives one file to several destinations', async () => {
+    const filePath = await writeBuildFile('server/rsc-fallback.json', '{}');
+
+    await handle([
+      staticFile('/about.rsc', filePath),
+      staticFile('/contact.rsc', filePath),
+    ]);
+
+    expect(await isSameFile(inOutput('about.rsc'), filePath)).toBe(true);
+    expect(await isSameFile(inOutput('contact.rsc'), filePath)).toBe(true);
+  });
+
+  it('replaces a file that is already at the destination', async () => {
+    const filePath = await writeBuildFile('static/chunks/main.js', 'new');
+    const destination = inOutput('_next/static/chunks/main.js');
+    await fs.mkdir(path.dirname(destination), { recursive: true });
+    await fs.writeFile(destination, 'old');
+
+    await handle([staticFile('/_next/static/chunks/main.js', filePath)]);
+
+    expect(await isSameFile(destination, filePath)).toBe(true);
+  });
+
+  // The public folder is copied first, so a folder from it can be where a file
+  // has to go. So can one left by an earlier build when `cleanDistDir` is off.
+  it('replaces a directory that is already at the destination', async () => {
+    const filePath = await writeBuildFile('server/app/feed.body', 'feed');
+    await fs.mkdir(inOutput('feed'), { recursive: true });
+    await fs.writeFile(path.join(inOutput('feed'), 'old.txt'), 'old');
+
+    await handle([staticFile('/feed', filePath)]);
+
+    expect(await isSameFile(inOutput('feed'), filePath)).toBe(true);
+  });
+
+  it('copies a file that cannot be linked', async () => {
+    vi.spyOn(fs, 'link').mockRejectedValueOnce(cannotLink('EXDEV'));
+    const filePath = await writeBuildFile('static/chunks/main.js', 'main');
+    const destination = inOutput('_next/static/chunks/main.js');
+
+    await handle([staticFile('/_next/static/chunks/main.js', filePath)]);
+
+    expect(await fs.readFile(destination, 'utf8')).toBe('main');
+    expect(await isSameFile(destination, filePath)).toBe(false);
+  });
+
+  // A link is only shared while it is under way. Once it is done nothing is
+  // remembered, so a later build in the same process links its own files.
+  it('links the new file when the same destination comes again later', async () => {
+    const first = await writeBuildFile('server/pages/en/404.html', 'first');
+    await handle([staticFile('/en/404', first)]);
+    await fs.rm(first);
+    const second = await writeBuildFile('server/pages/en/404.html', 'second');
+
+    await handle([staticFile('/en/404', second)]);
+
+    expect(await isSameFile(inOutput('en/404.html'), second)).toBe(true);
+    expect(await fs.readFile(inOutput('en/404.html'), 'utf8')).toBe('second');
+  });
+
+  it('fails when a file is missing, and links that destination afterwards', async () => {
+    const filePath = path.join(projectDir, '.next/server/pages/en/404.html');
+
+    await expect(
+      handle([staticFile('/en/404', filePath), staticFile('/en/404', filePath)])
+    ).rejects.toThrow();
+
+    await writeBuildFile('server/pages/en/404.html', '<html>404</html>');
+    await handle([staticFile('/en/404', filePath)]);
+
+    expect(await isSameFile(inOutput('en/404.html'), filePath)).toBe(true);
+  });
+});
+
 describe('handlePrerenderOutputs', () => {
   let vercelOutputDir: string;
 
@@ -365,29 +609,130 @@ describe('handlePrerenderOutputs', () => {
     );
   });
 
-  describe('initialMetadata', () => {
-    async function writtenConfig(output: AdapterOutput['PRERENDER']) {
-      await handlePrerenderOutputs([output], {
+  describe('a fallback without postponed state', () => {
+    const html = '<!DOCTYPE html><html><body>page</body></html>';
+    let filePath: string;
+    let fallbackPath: string;
+
+    beforeEach(async () => {
+      filePath = path.join(vercelOutputDir, 'source.html');
+      fallbackPath = path.join(
+        vercelOutputDir,
+        'functions',
+        'blog.prerender-fallback.html'
+      );
+      await fs.writeFile(filePath, html);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const blog = () =>
+      makePrerenderOutput({
+        filePath,
+        initialHeaders: { 'content-type': HTML_CONTENT_TYPE },
+      });
+
+    async function writeFallbacks(
+      outputs: Array<AdapterOutput['PRERENDER']>,
+      parents = nodeOutputsParentMap
+    ) {
+      await handlePrerenderOutputs(outputs, {
         config: {},
         vercelOutputDir,
-        nodeOutputsParentMap,
+        nodeOutputsParentMap: parents,
         rscContentType: RSC_CONTENT_TYPE,
         varyHeader: 'rsc',
       });
-
-      return JSON.parse(
-        await fs.readFile(
-          path.join(vercelOutputDir, 'functions', 'blog.prerender-config.json'),
-          'utf8'
-        )
-      );
     }
 
-    it('carries compute and htmlSize from the primary output verbatim', async () => {
+    // A copy can be a block-sharing clone with nothing in the page cache, so
+    // the fallback has to be the same file as the one the build wrote.
+    it('is the file the build wrote, under a second name', async () => {
+      await writeFallbacks([blog()]);
+
+      expect(await isSameFile(fallbackPath, filePath)).toBe(true);
+    });
+
+    it('is a copy when the file cannot be linked', async () => {
+      vi.spyOn(fs, 'link').mockRejectedValueOnce(cannotLink('EXDEV'));
+
+      await writeFallbacks([blog()]);
+
+      expect(await fs.readFile(fallbackPath, 'utf8')).toBe(html);
+      expect(await isSameFile(fallbackPath, filePath)).toBe(false);
+    });
+
+    it.each([2, 3])('accepts the same page %i times', async (times) => {
+      await writeFallbacks(Array.from({ length: times }, blog));
+
+      expect(await isSameFile(fallbackPath, filePath)).toBe(true);
+    });
+
+    // Every page that returns `notFound: true` falls back to the one 404 page.
+    it('gives one file to the fallbacks of several pages', async () => {
+      const docs: AdapterOutput['PRERENDER'] = {
+        ...blog(),
+        id: 'prerender-2',
+        pathname: '/docs',
+        route: '/docs',
+        parentOutputId: 'parent-2',
+      };
+      const parents = new Map(nodeOutputsParentMap).set('parent-2', {
+        ...parentOutput,
+        id: 'parent-2',
+        pathname: '/docs',
+      });
+
+      await writeFallbacks([blog(), docs], parents);
+
+      expect(await isSameFile(fallbackPath, filePath)).toBe(true);
+      expect(
+        await isSameFile(
+          path.join(vercelOutputDir, 'functions/docs.prerender-fallback.html'),
+          filePath
+        )
+      ).toBe(true);
+    });
+  });
+
+  async function writtenConfigs(outputs: AdapterOutput['PRERENDER'][]) {
+    await handlePrerenderOutputs(outputs, {
+      config: {},
+      vercelOutputDir,
+      nodeOutputsParentMap,
+      rscContentType: RSC_CONTENT_TYPE,
+      varyHeader: 'rsc',
+    });
+
+    return Promise.all(
+      outputs.map(async (output) =>
+        JSON.parse(
+          await fs.readFile(
+            path.join(
+              vercelOutputDir,
+              'functions',
+              `${output.pathname.slice(1)}.prerender-config.json`
+            ),
+            'utf8'
+          )
+        )
+      )
+    );
+  }
+
+  async function writtenConfig(output: AdapterOutput['PRERENDER']) {
+    const [config] = await writtenConfigs([output]);
+    return config;
+  }
+
+  describe('initialMetadata', () => {
+    it('carries compute and htmlSize verbatim', async () => {
       const config = await writtenConfig({
         ...makePrerenderOutput(undefined),
-        // Next.js emits the taxonomy all-or-nothing on the primary output;
-        // the adapter carries only `compute` and `htmlSize`.
+        // Each classified output supplies its own taxonomy. The adapter carries
+        // only `compute` and `htmlSize`.
         routeType: 'page',
         response: 'initial',
         compute: 'resuming',
@@ -420,11 +765,118 @@ describe('handlePrerenderOutputs', () => {
     });
 
     it('omits initialMetadata when Next.js supplied no compute', async () => {
-      // Sibling RSC/data/segment outputs and builds from older Next.js
-      // versions carry no taxonomy, and must not gain an empty object.
+      // Unclassified outputs and builds from older Next.js versions must not
+      // gain an empty metadata object.
       const config = await writtenConfig(makePrerenderOutput(undefined));
 
       expect(config).not.toHaveProperty('initialMetadata');
+    });
+  });
+
+  describe('onMiss', () => {
+    it.each([
+      {
+        name: 'complete static output',
+        response: 'complete',
+        compute: 'static',
+        onMiss: 'sync',
+      },
+      {
+        name: 'HTML with client-only pending UI',
+        response: 'initial',
+        compute: 'static',
+        onMiss: 'sync',
+      },
+      {
+        name: 'static navigation without a fallback',
+        response: 'empty',
+        compute: 'static',
+        onMiss: 'sync',
+      },
+      {
+        name: 'explicitly blocking parameter matching',
+        response: 'empty',
+        compute: 'blocking',
+        onMiss: 'sync',
+      },
+      {
+        name: 'partial HTML with server continuation',
+        response: 'initial',
+        compute: 'resuming',
+        onMiss: 'dynamic',
+      },
+      {
+        name: 'request-time rendering without initial content',
+        response: 'empty',
+        compute: 'dynamic',
+        onMiss: 'dynamic',
+      },
+    ] as const)(
+      'emits $onMiss for $name',
+      async ({ response, compute, onMiss }) => {
+        const config = await writtenConfig({
+          ...makePrerenderOutput(undefined),
+          routeType: 'page',
+          response,
+          compute,
+        });
+
+        expect(config.onMiss).toBe(onMiss);
+      }
+    );
+
+    it('derives independent HTML and full-route RSC policies within a group', async () => {
+      const [htmlConfig, rscConfig] = await writtenConfigs([
+        {
+          ...makePrerenderOutput(undefined),
+          routeType: 'shell',
+          response: 'complete',
+          compute: 'static',
+          htmlSize: 128,
+        },
+        {
+          ...makePrerenderOutput(undefined),
+          id: 'prerender-2',
+          pathname: '/blog.rsc',
+          routeType: 'shell',
+          response: 'empty',
+          compute: 'dynamic',
+        },
+      ]);
+
+      expect(htmlConfig.onMiss).toBe('sync');
+      expect(htmlConfig.initialMetadata).toEqual({
+        compute: 'static',
+        htmlSize: 128,
+      });
+      expect(rscConfig.onMiss).toBe('dynamic');
+      expect(rscConfig.initialMetadata).toEqual({ compute: 'dynamic' });
+    });
+
+    it.each([
+      '/blog',
+      '/blog.rsc',
+      '/blog.segments/_full.segment.rsc',
+      '/blog.json',
+    ])('omits onMiss for unclassified output %s', async (pathname) => {
+      const config = await writtenConfig({
+        ...makePrerenderOutput(undefined),
+        pathname,
+      });
+
+      expect(config).not.toHaveProperty('onMiss');
+    });
+
+    it('omits onMiss for Route Handler outputs', async () => {
+      const config = await writtenConfig({
+        ...makePrerenderOutput(undefined),
+        routeType: 'route',
+        response: 'complete',
+        compute: 'static',
+      });
+
+      expect(config).not.toHaveProperty('onMiss');
+      expect(config.initialMetadata).toEqual({ compute: 'static' });
     });
   });
 });

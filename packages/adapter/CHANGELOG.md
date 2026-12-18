@@ -1,5 +1,77 @@
 # @next-community/adapter-vercel
 
+## 0.1.0-beta.49
+
+### Patch Changes
+
+- [#162](https://github.com/nextjs/adapter-vercel/pull/162) [`c1624f0`](https://github.com/nextjs/adapter-vercel/commit/c1624f0c0a46669260ac7024d8778d7f563edcaf) Thanks [@unstubbable](https://github.com/unstubbable)! - Derive prerender `onMiss` from each output's Next.js `compute` classification
+
+## 0.1.0-beta.48
+
+### Patch Changes
+
+- [#196](https://github.com/nextjs/adapter-vercel/pull/196) [`d2e6839`](https://github.com/nextjs/adapter-vercel/commit/d2e68392dce710e6916af62d4507aa21034ef9a9) Thanks [@jamiboym](https://github.com/jamiboym)! - Remove unused `/index.action` route normalization
+
+## 0.1.0-beta.47
+
+### Patch Changes
+
+- [#189](https://github.com/nextjs/adapter-vercel/pull/189) [`e2d2b13`](https://github.com/nextjs/adapter-vercel/commit/e2d2b132f4915b56e0b80d1c2316d4a6d6ce39ec) Thanks [@mischnic](https://github.com/mischnic)! - Enable the minimalModeOnly capability
+
+- [#192](https://github.com/nextjs/adapter-vercel/pull/192) [`7926e92`](https://github.com/nextjs/adapter-vercel/commit/7926e92913beb532cbf75c7118317a4f02ef6c62) Thanks [@mischnic](https://github.com/mischnic)! - chore: typecheck PrerenderConfig
+
+## 0.1.0-beta.46
+
+### Patch Changes
+
+- [#134](https://github.com/nextjs/adapter-vercel/pull/134) [`0525251`](https://github.com/nextjs/adapter-vercel/commit/052525138fe48a72361d62f192b5101804719bac) Thanks [@andrewimm](https://github.com/andrewimm)! - Reduce filesystem calls when writing static, prerender, and function outputs
+
+- [#188](https://github.com/nextjs/adapter-vercel/pull/188) [`da6bb6a`](https://github.com/nextjs/adapter-vercel/commit/da6bb6a42f887b80a9f7e2a41fb0dead7be67828) Thanks [@styfle](https://github.com/styfle)! - Allow `htmlLimitedBots` regexes up to 5,120 UTF-8 bytes in `afterCacheBypass`.
+
+## 0.1.0-beta.45
+
+### Patch Changes
+
+- [#186](https://github.com/nextjs/adapter-vercel/pull/186) [`5cb6d26`](https://github.com/nextjs/adapter-vercel/commit/5cb6d2640053eafba6c3765f1618e01a4e1c746e) Thanks [@janory](https://github.com/janory)! - Fix builds that failed with "Source and destination must not be the same" when Next.js lists the same output more than once, as it does for the default locale's error pages of an app with i18n
+
+## 0.1.0-beta.44
+
+### Patch Changes
+
+- [#183](https://github.com/nextjs/adapter-vercel/pull/183) [`9f5bd8e`](https://github.com/nextjs/adapter-vercel/commit/9f5bd8efc66b494f57f07e383c3db987a169d07d) Thanks [@janory](https://github.com/janory)! - Hard-link static files and prerender fallbacks into the output directory instead of copying them, so the output stays in the page cache for whatever reads it next
+
+## 0.1.0-beta.43
+
+### Patch Changes
+
+- [#180](https://github.com/nextjs/adapter-vercel/pull/180) [`f8ae737`](https://github.com/nextjs/adapter-vercel/commit/f8ae7375de07a875a83247a465ab2fb58fa5deef) Thanks [@styfle](https://github.com/styfle)! - Warn when an `htmlLimitedBots` regex exceeds the 4,096 UTF-8 byte limit for Vercel's deployment matcher with Cache Components.
+
+## 0.1.0-beta.42
+
+### Patch Changes
+
+- [#177](https://github.com/nextjs/adapter-vercel/pull/177) [`5d2225e`](https://github.com/nextjs/adapter-vercel/commit/5d2225ea10ca7d14a55a1ee0c9b4cd6cf8d40c19) Thanks [@styfle](https://github.com/styfle)! - Remove the build environment opt-in for the HTML-limited bot policy and method-based prerender bypass rules.
+
+- [#175](https://github.com/nextjs/adapter-vercel/pull/175) [`ff6ce82`](https://github.com/nextjs/adapter-vercel/commit/ff6ce8247b6c59937ca1d92977d8fd3b56588ba2) Thanks [@unstubbable](https://github.com/unstubbable)! - Allow `htmlLimitedBots` regexes up to 4,096 UTF-8 bytes in `afterCacheBypass`.
+
+## 0.1.0-beta.41
+
+### Minor Changes
+
+- [#173](https://github.com/nextjs/adapter-vercel/pull/173) [`e192a3e`](https://github.com/nextjs/adapter-vercel/commit/e192a3eca0cbadf2aa477cc18ffb7012151998cf) Thanks [@timneutkens](https://github.com/timneutkens)! - Use version 2 of the hosted Go packager contract, allowing the packager to choose container or executable packaging for each output. Go route handlers become container functions, while `proxy.go` middleware stays executable according to the packager result. Containers use an image handler and optional staged OCI layout; executables include the launcher, user server, and assets. Separate assets on container outputs must be embedded with `go:embed`. Version 1 packagers are no longer supported, and an optional close hook releases build resources.
+
+## 0.1.0-beta.40
+
+### Patch Changes
+
+- [#171](https://github.com/nextjs/adapter-vercel/pull/171) [`1765c7b`](https://github.com/nextjs/adapter-vercel/commit/1765c7bbfc99d8286c1f08bd9d916b27ed8cad69) Thanks [@unstubbable](https://github.com/unstubbable)! - Require `VERCEL_NEXT_ADAPTER_PRERENDER_BYPASS_POLICIES=1` to enable the HTML-limited bot policy and method-based prerender bypass rules.
+
+## 0.1.0-beta.39
+
+### Patch Changes
+
+- [#168](https://github.com/nextjs/adapter-vercel/pull/168) [`72791e8`](https://github.com/nextjs/adapter-vercel/commit/72791e8d15d8e2082b3e9cf22808c3541781154a) Thanks [@unstubbable](https://github.com/unstubbable)! - Declare support for HTML-limited bot prerenders and method-based prerender bypass rules through getCapabilities. Emit the deployment-level bot policy and preserve the bypass conditions supplied by Next.js.
+
 ## 0.1.0-beta.38
 
 ### Minor Changes

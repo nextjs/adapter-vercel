@@ -1,2 +1,5 @@
 packages:
   - "packages/*"
+
+catalog:
+  next: 16.6.0-canary.18

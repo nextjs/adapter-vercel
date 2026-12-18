@@ -1,0 +1,45 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "react"],
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/.vercel/**",
+    "**/api/generated/**",
+    "**/.prebuilt/**",
+    "**/.turbo/**",
+    "**/.next/**",
+    "**/.env/**",
+    "**/target/**",
+    "**/tests/fixture/**",
+    "**/tests/errors/**"
+  ],
+  "rules": {
+    "no-unused-vars": [
+      "error",
+      {
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ],
+    "prefer-const": "error",
+    "typescript/consistent-type-imports": [
+      "error",
+      {
+        "disallowTypeAnnotations": false
+      }
+    ],
+    "typescript/no-non-null-assertion": "warn",
+    "typescript/no-explicit-any": "warn",
+    "react/exhaustive-deps": "warn",
+    "react/no-array-index-key": "warn",
+    "oxc/no-accumulating-spread": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["packages/adapter/src/edge-function-template.ts"],
+      "rules": {
+        "no-useless-escape": "off"
+      }
+    }
+  ]
+}

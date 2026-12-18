@@ -4,6 +4,7 @@ import {
   getLambdaOptionsFromFunction,
   getNodeVersion,
   type NodejsLambda,
+  type Prerender,
 } from '@vercel/build-utils';
 import type { RouteWithSrc } from '@vercel/routing-utils';
 import { Sema } from 'async-sema';
@@ -56,6 +57,63 @@ const copy = async (src: string, dest: string) => {
   await fse.copy(src, dest);
 };
 
+/**
+ * Gives a file that the build wrote a second name in the output directory.
+ *
+ * A hard link is the same file, so whoever reads the output next finds it in
+ * the page cache, where the build left it. A copy is not: `copyFile` clones the
+ * file on filesystems that share blocks between files, and a clone is a new
+ * file with nothing in the page cache, which its first reader then has to read
+ * back from disk. Falls back to a copy where a link is not possible.
+ */
+const linkOrCopy = async (src: string, dest: string) => {
+  await fse.remove(dest);
+  try {
+    await fs.link(src, dest);
+  } catch {
+    await fse.copy(src, dest);
+  }
+};
+
+const linksInFlight = new Map<string, Promise<void>>();
+
+/**
+ * Links a file into the output, once per destination at a time.
+ *
+ * Next.js can list the same destination more than once, and those entries are
+ * handled at the same time. Two links racing for one destination fail, because
+ * the second one finds the first one's file. So a repeat waits for the link
+ * that is already under way instead of starting its own.
+ */
+const linkOnce = async (src: string, dest: string) => {
+  const inFlight = linksInFlight.get(dest);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const link = linkOrCopy(src, dest);
+  linksInFlight.set(dest, link);
+  try {
+    await link;
+  } finally {
+    linksInFlight.delete(dest);
+  }
+};
+
+// many outputs share the same parent directories so only
+// create each directory once
+const createEnsureDir = () => {
+  const dirs = new Map<string, Promise<unknown>>();
+  return (dir: string) => {
+    let promise = dirs.get(dir);
+    if (!promise) {
+      promise = fs.mkdir(dir, { recursive: true });
+      dirs.set(dir, promise);
+    }
+    return promise;
+  };
+};
+
 const writeLock = new Map<string, Promise<void>>();
 
 const writeIfNotExists = async (filePath: string, content: string) => {
@@ -74,6 +132,18 @@ const writeIfNotExists = async (filePath: string, content: string) => {
 };
 
 type Regions = string | string[];
+
+type PrerenderConfig = Omit<
+  ConstructorParameters<typeof Prerender>[0],
+  'fallback' | 'initialHeaders' | 'initialMetadata'
+> & {
+  fallback: string | null;
+  initialHeaders?: Record<string, string | string[]>;
+  initialMetadata?: {
+    compute: NonNullable<AdapterOutput['PRERENDER']['compute']>;
+    htmlSize?: NonNullable<AdapterOutput['PRERENDER']['htmlSize']>;
+  };
+};
 
 const vercelFunctionRegionsVar = process.env.VERCEL_FUNCTION_REGIONS;
 let vercelFunctionRegions: string[] | undefined;
@@ -166,6 +236,7 @@ export async function handleStaticOutputs(
   }
 ) {
   const fsSema = new Sema(16, { capacity: outputs.length });
+  const ensureDir = createEnsureDir();
 
   await Promise.all(
     outputs.map(async (output) => {
@@ -193,8 +264,8 @@ export async function handleStaticOutputs(
       );
       const destDirectory = path.dirname(destination);
 
-      await fs.mkdir(destDirectory, { recursive: true });
-      await copy(output.filePath, destination);
+      await ensureDir(destDirectory);
+      await linkOnce(output.filePath, destination);
 
       fsSema.release();
     })
@@ -321,7 +392,7 @@ function resolveNodeFunctionMaxDuration({
 }: {
   generatedConfigOpts?: LambdaOptionOverrides;
   outputConfigMaxDuration?: number;
-  vercelConfigMaxDuration?: number;
+  vercelConfigMaxDuration?: LambdaOptionOverrides['maxDuration'];
 }) {
   return (
     generatedConfigOpts?.maxDuration ??
@@ -435,6 +506,7 @@ export async function handleNodeOutputs(
   );
 
   const fsSema = new Sema(16, { capacity: nodeOutputs.length });
+  const ensureDir = createEnsureDir();
   const functionsDir = path.join(vercelOutputDir, 'functions');
   const handlerRelativeDir = path.posix.relative(repoRoot, projectDir);
 
@@ -537,7 +609,6 @@ export async function handleNodeOutputs(
         functionsDir,
         `${normalizeIndexPathname(output.pathname, config)}.func`
       );
-      await fs.mkdir(functionDir, { recursive: true });
 
       const files: Record<string, string> = {};
       const filesHashes: Record<string, string> | undefined =
@@ -589,7 +660,8 @@ export async function handleNodeOutputs(
       }
 
       const handlerAbsolutePath = path.join(functionDir, handlerRelativePath);
-      await fs.mkdir(path.dirname(handlerAbsolutePath), { recursive: true });
+      // creates functionDir as well
+      await ensureDir(path.dirname(handlerAbsolutePath));
       await writeIfNotExists(handlerAbsolutePath, handlerSource);
       if (filesHashes) {
         filesHashes[handlerRelativePath] = handlerSourceHash;
@@ -659,6 +731,29 @@ export async function handleNodeOutputs(
   );
 }
 
+function getPrerenderOnMiss(
+  output: AdapterOutput['PRERENDER']
+): 'sync' | 'dynamic' | undefined {
+  if (
+    output.routeType === undefined ||
+    output.routeType === 'route' ||
+    output.response === undefined
+  ) {
+    return undefined;
+  }
+
+  switch (output.compute) {
+    case 'static':
+    case 'blocking':
+      return 'sync';
+    case 'dynamic':
+    case 'resuming':
+      return 'dynamic';
+    default:
+      return undefined;
+  }
+}
+
 export async function handlePrerenderOutputs(
   prerenderOutputs: Array<AdapterOutput['PRERENDER']>,
   {
@@ -679,6 +774,7 @@ export async function handlePrerenderOutputs(
 ) {
   const prerenderParentIds = new Set<string>();
   const fsSema = new Sema(16, { capacity: prerenderOutputs.length });
+  const ensureDir = createEnsureDir();
   const functionsDir = path.join(vercelOutputDir, 'functions');
 
   await Promise.all(
@@ -739,10 +835,11 @@ export async function handlePrerenderOutputs(
           `${normalizeIndexPathname(output.pathname, config)}.func`
         );
 
+        // the prerender config, fallback, and function symlink all live
+        // in the same directory
+        await ensureDir(path.dirname(prerenderConfigPath));
+
         if (output.pathname !== parentNodeOutput.pathname) {
-          await fs.mkdir(path.dirname(prerenderFunctionDir), {
-            recursive: true,
-          });
           await fs
             .symlink(
               path.relative(
@@ -804,74 +901,69 @@ export async function handlePrerenderOutputs(
           );
         }
 
-        await fs.mkdir(path.dirname(prerenderConfigPath), { recursive: true });
         await writeIfNotExists(
           prerenderConfigPath,
-          JSON.stringify(
-            // TODO: strongly type this
-            {
-              group: output.groupId,
-              exposeErrBody: true,
-              expiration:
-                typeof output.fallback?.initialRevalidate !== 'undefined'
-                  ? output.fallback?.initialRevalidate
-                  : 1,
+          JSON.stringify({
+            group: output.groupId,
+            exposeErrBody: true,
+            expiration:
+              typeof output.fallback?.initialRevalidate !== 'undefined'
+                ? output.fallback?.initialRevalidate
+                : 1,
 
-              staleExpiration: output.fallback?.initialExpiration,
+            staleExpiration: output.fallback?.initialExpiration,
 
-              sourcePath: parentNodeOutput?.pathname,
+            sourcePath: parentNodeOutput?.pathname,
 
-              // send matches in query instead of x-now-route-matches
-              // legacy header
-              passQuery: true,
-              allowQuery: output.config.allowQuery,
-              allowHeader: output.config.allowHeader,
-              partialFallback: output.config.partialFallback || undefined,
+            // send matches in query instead of x-now-route-matches
+            // legacy header
+            passQuery: true,
+            allowQuery: output.config.allowQuery,
+            allowHeader: output.config.allowHeader,
+            partialFallback: output.config.partialFallback || undefined,
 
-              bypassToken: output.config.bypassToken,
-              experimentalBypassFor: output.config.bypassFor,
+            bypassToken: output.config.bypassToken,
+            experimentalBypassFor: output.config.bypassFor,
 
-              // Build-time serving metadata, carried verbatim from Next.js.
-              // Next.js sets the taxonomy only on a prerender group's primary
-              // output, so sibling RSC/data/segment configs omit the field,
-              // and older Next.js versions omit it everywhere. The values
-              // describe the deployment as it was built — revalidation can
-              // change a route's behavior over the deployment's lifetime.
-              initialMetadata:
-                output.compute !== undefined
-                  ? {
-                      compute: output.compute,
-                      // Zero is a real shell size — a shell that postponed
-                      // everything — so this tests for presence, not
-                      // truthiness. Absent means there is no HTML shell to
-                      // measure (route handlers, Pages Router).
-                      ...(output.htmlSize !== undefined
-                        ? { htmlSize: output.htmlSize }
-                        : {}),
-                    }
-                  : undefined,
+            onMiss: getPrerenderOnMiss(output),
 
-              initialHeaders,
-              initialStatus: output.fallback?.initialStatus,
-
-              fallback: prerenderFallbackPath
-                ? path.posix.relative(
-                    path.dirname(prerenderConfigPath),
-                    prerenderFallbackPath
-                  )
-                : null,
-
-              chain: output.pprChain
+            // Each classified output supplies its own build-time metadata.
+            // Unclassified outputs and older Next.js versions omit it.
+            // Revalidation can change a route's behavior after deployment.
+            initialMetadata:
+              output.compute !== undefined
                 ? {
-                    ...output.pprChain,
-                    outputPath: path.posix.join(
-                      './',
-                      `${normalizeIndexPathname(output.pathname, config)}`
-                    ),
+                    compute: output.compute,
+                    // Zero is a real shell size — a shell that postponed
+                    // everything — so this tests for presence, not
+                    // truthiness. Absent means there is no HTML shell to
+                    // measure (route handlers, Pages Router).
+                    ...(output.htmlSize !== undefined
+                      ? { htmlSize: output.htmlSize }
+                      : {}),
                   }
                 : undefined,
-            }
-          )
+
+            initialHeaders,
+            initialStatus: output.fallback?.initialStatus,
+
+            fallback: prerenderFallbackPath
+              ? path.posix.relative(
+                  path.dirname(prerenderConfigPath),
+                  prerenderFallbackPath
+                )
+              : null,
+
+            chain: output.pprChain
+              ? {
+                  ...output.pprChain,
+                  outputPath: path.posix.join(
+                    './',
+                    `${normalizeIndexPathname(output.pathname, config)}`
+                  ),
+                }
+              : undefined,
+          } satisfies PrerenderConfig)
         );
 
         if (
@@ -880,8 +972,7 @@ export async function handlePrerenderOutputs(
           // if postponed state is not present we write the fallback file above
           !output.fallback.postponedState
         ) {
-          // we use link to avoid copying files un-necessarily
-          await copy(output.fallback.filePath, prerenderFallbackPath);
+          await linkOnce(output.fallback.filePath, prerenderFallbackPath);
         }
 
         if (output.fallback && Object.keys(initialHeaders || {}).length === 0) {
@@ -926,6 +1017,7 @@ export async function handleEdgeOutputs(
   }
 ) {
   const fsSema = new Sema(16, { capacity: edgeOutputs.length });
+  const ensureDir = createEnsureDir();
   const functionsDir = path.join(vercelOutputDir, 'functions');
   const handlerRelativeDir = path.posix.relative(repoRoot, projectDir);
 
@@ -937,7 +1029,6 @@ export async function handleEdgeOutputs(
         functionsDir,
         `${normalizeIndexPathname(output.pathname, config)}.func`
       );
-      await fs.mkdir(functionDir, { recursive: true });
 
       const files: Record<string, string> = {};
       const jsRegex = /\.(m|c)?js$/;
@@ -1000,7 +1091,8 @@ export async function handleEdgeOutputs(
         handlerRelativeDir,
         'index.js'
       );
-      await fs.mkdir(path.dirname(handlerFilePath), { recursive: true });
+      // creates functionDir as well
+      await ensureDir(path.dirname(handlerFilePath));
       await writeIfNotExists(handlerFilePath, edgeSource.toString());
 
       const edgeConfig: EdgeFunctionConfig = {
@@ -1051,7 +1143,7 @@ export async function handleMiddleware(
   } else if (output.runtime === 'edge') {
     await handleEdgeOutputs([output], ctx);
   } else if (output.runtime === 'go') {
-    // Executable packaging is shared with Go route outputs in handleGoOutputs.
+    // Go function packaging is handled alongside route outputs in handleGoOutputs.
   } else {
     throw new Error(`Invalid middleware output ${JSON.stringify(output)}`);
   }
@@ -1092,7 +1184,17 @@ export async function usesSrcDirectory(workPath: string): Promise<boolean> {
 }
 
 function isDirectory(path: string) {
-  return fse.lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  try {
+    return (
+      fse.lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false
+    );
+  } catch (error) {
+    // Generated metadata routes can have a file as a parent (favicon.ico/route).
+    if (error instanceof Error && 'code' in error && error.code === 'ENOTDIR') {
+      return false;
+    }
+    throw error;
+  }
 }
 
 export async function getSourceFilePathFromPage({
