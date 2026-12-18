@@ -117,7 +117,6 @@ describe('node handler route captures', () => {
       launcherPath,
       getHandlerSource({
         projectRelativeDistDir: '.next',
-        prerenderFallbackFalseMap: {},
         nextConfig: {},
       })
     );
@@ -127,9 +126,11 @@ describe('node handler route captures', () => {
     return async function invoke({
       url,
       matchedPath,
+      functionRoute,
     }: {
       url: string;
       matchedPath: string;
+      functionRoute?: string;
     }): Promise<Invocation> {
       const response = {
         statusCode: 0,
@@ -150,6 +151,7 @@ describe('node handler route captures', () => {
           headers: {
             host: 'example.test',
             'x-matched-path': matchedPath,
+            ...(functionRoute && { 'x-matched-function-route': functionRoute }),
           },
         },
         response,
@@ -174,6 +176,43 @@ describe('node handler route captures', () => {
       },
     });
   }
+
+  it('recovers rewritten params for the proxy-selected function route', async () => {
+    const invoke = await setupOptionalCatchallRoute();
+    const invocation = await invoke({
+      url: '/latest',
+      matchedPath: '/en/books.rsc',
+      functionRoute: '/[locale]/[[...filterSlugs]].rsc',
+    });
+
+    expect(invocation.url).toBe('/latest?nxtPlocale=en&nxtPfilterSlugs=books');
+  });
+
+  it('recovers params for a concrete prerender served by its source route', async () => {
+    const invoke = await setupOptionalCatchallRoute();
+    const invocation = await invoke({
+      url: '/en/books',
+      matchedPath: '/en/books',
+      functionRoute: '/[locale]/[[...filterSlugs]]',
+    });
+
+    expect(invocation.url).toBe(
+      '/en/books?nxtPlocale=en&nxtPfilterSlugs=books'
+    );
+  });
+
+  it('falls back to the matched pathname when the function route is unknown', async () => {
+    const invoke = await setupOptionalCatchallRoute();
+    const invocation = await invoke({
+      url: '/en/books',
+      matchedPath: '/en/books',
+      functionRoute: '/en/books',
+    });
+
+    expect(invocation.url).toBe(
+      '/en/books?nxtPlocale=en&nxtPfilterSlugs=books'
+    );
+  });
 
   it('recovers concrete parent params without synthesizing an omitted optional catch-all', async () => {
     const invoke = await setupOptionalCatchallRoute();
@@ -372,7 +411,6 @@ describe('node handler proxy loading', () => {
       launcherPath,
       getHandlerSource({
         projectRelativeDistDir: '.next',
-        prerenderFallbackFalseMap: {},
         isMiddleware: true,
       })
     );
@@ -446,7 +484,10 @@ describe('node handler basePath without x-matched-path', () => {
 
   // Each app entry maps a route (as Next.js reports it, without basePath) to
   // its entry file under `.next/server/app`, e.g. `/foo` -> `/foo/route`.
-  async function setupApp(entries: Record<string, string>) {
+  async function setupApp(
+    entries: Record<string, string>,
+    { locales }: { locales?: string[] } = {}
+  ) {
     const projectDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'adapter-node-handler-base-path-')
     );
@@ -481,6 +522,9 @@ describe('node handler basePath without x-matched-path', () => {
           routeKeys: {},
         })),
         dynamicRoutes: [],
+        ...(locales && {
+          i18n: { locales, defaultLocale: locales[0] },
+        }),
       })
     );
     await fs.writeFile(
@@ -501,7 +545,6 @@ describe('node handler basePath without x-matched-path', () => {
       launcherPath,
       getHandlerSource({
         projectRelativeDistDir: '.next',
-        prerenderFallbackFalseMap: {},
         nextConfig: { basePath },
       })
     );
@@ -511,9 +554,11 @@ describe('node handler basePath without x-matched-path', () => {
     return async function invoke({
       url,
       matchedPath,
+      functionRoute,
     }: {
       url: string;
       matchedPath?: string;
+      functionRoute?: string;
     }): Promise<{ entry: string; url: string }> {
       const response = {
         statusCode: 0,
@@ -526,6 +571,9 @@ describe('node handler basePath without x-matched-path', () => {
       const headers: Record<string, string> = { host: 'example.test' };
       if (matchedPath !== undefined) {
         headers['x-matched-path'] = matchedPath;
+      }
+      if (functionRoute !== undefined) {
+        headers['x-matched-function-route'] = functionRoute;
       }
 
       await launcher({ url, method: 'POST', headers }, response, {});
@@ -567,6 +615,74 @@ describe('node handler basePath without x-matched-path', () => {
     });
 
     expect(invocation.entry).toBe(`${basePath}/api/queue/route`);
+  });
+
+  it('uses the selected function route instead of the matched pathname', async () => {
+    const invoke = await setupApp({ '/': '/page', '/other': '/other/page' });
+    const invocation = await invoke({
+      url: `${basePath}/other`,
+      matchedPath: '/other',
+      functionRoute: `${basePath}/index`,
+    });
+
+    expect(invocation.entry).toBe('/page');
+  });
+
+  it('does not resolve a function artifact to a co-bundled page named like it', async () => {
+    // Page /admin is emitted as artifact `${basePath}/admin`, which is also
+    // the name of the page served at `${basePath}${basePath}/admin`.
+    const invoke = await setupApp({
+      '/admin': '/admin/page',
+      [`${basePath}/admin`]: `${basePath}/admin/page`,
+    });
+    const invocation = await invoke({
+      url: `${basePath}/admin`,
+      matchedPath: '/admin',
+      functionRoute: `${basePath}/admin`,
+    });
+
+    expect(invocation.entry).toBe('/admin/page');
+  });
+
+  it('ignores a function route outside the basePath', async () => {
+    const invoke = await setupApp({
+      '/admin': '/admin/page',
+      '/other': '/other/page',
+    });
+    const invocation = await invoke({
+      url: `${basePath}/other`,
+      matchedPath: '/other',
+      functionRoute: '/admin',
+    });
+
+    expect(invocation.entry).toBe('/other/page');
+  });
+
+  it('does not strip a locale from the function route', async () => {
+    // A localized artifact name could equally be an unlocalized app route,
+    // so it must not be guessed into a different page.
+    const invoke = await setupApp(
+      { '/about': '/about/page', '/other': '/other/page' },
+      { locales: ['en', 'de'] }
+    );
+    const invocation = await invoke({
+      url: `${basePath}/de/other`,
+      matchedPath: '/de/other',
+      functionRoute: `${basePath}/de/about`,
+    });
+
+    expect(invocation.entry).toBe('/other/page');
+  });
+
+  it('falls back to the matched pathname when the function route is unknown', async () => {
+    const invoke = await setupApp({ '/': '/page', '/other': '/other/page' });
+    const invocation = await invoke({
+      url: `${basePath}/other`,
+      matchedPath: '/other',
+      functionRoute: `${basePath}/missing`,
+    });
+
+    expect(invocation.entry).toBe('/other/page');
   });
 
   it('only strips the basePath at a segment boundary', async () => {

@@ -9,7 +9,6 @@ import type { RoutesManifest } from 'next/dist/build';
 export const getHandlerSource = (ctx: {
   // relative to launcher file
   projectRelativeDistDir: string;
-  prerenderFallbackFalseMap: Record<string, string[]>;
   isMiddleware?: boolean;
   nextConfig?: NextConfig;
   nextEnvLoaderPathRelativeToProjectDir?: string;
@@ -89,11 +88,6 @@ export const getHandlerSource = (ctx: {
           const path = require('path') as typeof import('path');
           const relativeDistDir = process.env
             .__PRIVATE_RELATIVE_DIST_DIR as string;
-          const prerenderFallbackFalseMap = process.env
-            .__PRIVATE_PRERENDER_FALLBACK_MAP as unknown as Record<
-            string,
-            string[]
-          >;
           const basePath = process.env.__PRIVATE_BASE_PATH as string;
 
           // - we need to process dynamic routes for matching
@@ -211,22 +205,54 @@ export const getHandlerSource = (ctx: {
             routeKeys?: Record<string, string>;
           };
 
-          function matchUrlToPage(urlPathname: string): {
+          function stripBasePath(pathname: string): string {
+            return basePath &&
+              (pathname === basePath || pathname.startsWith(`${basePath}/`))
+              ? pathname.slice(basePath.length) || '/'
+              : pathname;
+          }
+
+          function stripPayloadSuffix(pathname: string): string {
+            return normalizeDataPath(pathname)
+              .replace(/\.segments(\/.*)\.segment\.rsc$/, '')
+              .replace(/\.rsc$/, '');
+          }
+
+          // Function artifacts are named by their output pathname, which always
+          // carries the basePath. Map one to its page in exactly one way: trying
+          // the raw name too would let /docs/admin (page /admin) resolve to a
+          // co-bundled page literally named /docs/admin, running a handler the
+          // requested URL's middleware never covered.
+          function functionRouteToPage(
+            functionRoute: string | string[] | undefined
+          ): string | undefined {
+            if (typeof functionRoute !== 'string') return;
+            let pathname = functionRoute;
+            if (basePath) {
+              if (
+                pathname !== basePath &&
+                !pathname.startsWith(`${basePath}/`)
+              ) {
+                return;
+              }
+              pathname = pathname.slice(basePath.length) || '/';
+            }
+            if (!pathname.startsWith('/')) return;
+            pathname = stripPayloadSuffix(pathname);
+            return pathname === '/index' ? '/' : pathname;
+          }
+
+          function matchUrlToPage(
+            urlPathname: string,
+            functionRoute: string | string[] | undefined
+          ): {
             matchedPathname: string;
             locale?: string;
             matches?: RegExpMatchArray | null;
             matchedRoute?: MatchedRoute;
           } {
             // normalize first
-            urlPathname = normalizeDataPath(urlPathname);
-
-            for (const suffixRegex of [
-              /\.segments(\/.*)\.segment\.rsc$/,
-              /\.rsc$/,
-            ]) {
-              urlPathname = urlPathname.replace(suffixRegex, '');
-            }
-            const urlPathnameWithLocale = urlPathname;
+            urlPathname = stripPayloadSuffix(urlPathname);
             const normalizeResult = normalizeLocalePath(
               urlPathname,
               i18n?.locales
@@ -235,6 +261,34 @@ export const getHandlerSource = (ctx: {
             urlPathname = urlPathname.replace(/\/$/, '') || '/';
 
             const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
+
+            const page = functionRouteToPage(functionRoute);
+            if (page !== undefined) {
+              // The proxy has already selected an eligible function. Use the
+              // URL only to recover params for that route.
+              const route = combinedRoutes.find((route) => route.page === page);
+              const appPage = inversedAppRoutesManifest[page];
+              // Reserved error pages can be absent from the routes manifest.
+              if (
+                route ||
+                appPage ||
+                page === '/404' ||
+                page === '/500' ||
+                page === '/_error'
+              ) {
+                return {
+                  matchedPathname: appPage || page,
+                  locale: normalizeResult.locale,
+                  matchedRoute: route,
+                  matches:
+                    route && page !== urlPathname
+                      ? urlPathname.match(route.namedRegex)
+                      : undefined,
+                };
+              }
+              // An unrecognized route must not take the page down: fall back
+              // to resolving the matched pathname, as when the header is absent.
+            }
 
             // attempt matching literal page first
             for (const route of combinedRoutes) {
@@ -247,28 +301,14 @@ export const getHandlerSource = (ctx: {
               }
             }
 
-            // check all routes considering fallback false entries
-            for (const route of [...staticRoutes, ...dynamicRoutes]) {
+            // Direct invocations can bypass the proxy and have no route header;
+            // an unresolvable route header also lands here.
+            for (const route of combinedRoutes) {
               const matches = urlPathname.match(route.namedRegex);
               if (
                 matches ||
                 (urlPathname === '/index' && route.namedRegex.test('/'))
               ) {
-                const fallbackFalseMap = prerenderFallbackFalseMap[route.page];
-
-                // if this matches a dynamic route that uses fallback: false
-                // but the route isn't included we don't consider it match
-                // and continue matching
-                if (
-                  fallbackFalseMap &&
-                  !(
-                    fallbackFalseMap.includes(urlPathname) ||
-                    fallbackFalseMap.includes(urlPathnameWithLocale)
-                  )
-                ) {
-                  continue;
-                }
-
                 return {
                   matchedPathname:
                     inversedAppRoutesManifest[route.page] || route.page,
@@ -444,20 +484,17 @@ export const getHandlerSource = (ctx: {
                 // queue trigger callbacks) arrive without the header, and
                 // their URL still carries the basePath, which the page lookup
                 // below must not see.
-                if (
-                  basePath &&
-                  (urlPathname === basePath ||
-                    urlPathname.startsWith(`${basePath}/`))
-                ) {
-                  urlPathname = urlPathname.slice(basePath.length) || '/';
-                }
+                urlPathname = stripBasePath(urlPathname);
               }
               const {
                 matchedPathname: page,
                 locale,
                 matches,
                 matchedRoute,
-              } = matchUrlToPage(urlPathname);
+              } = matchUrlToPage(
+                urlPathname,
+                req.headers['x-matched-function-route']
+              );
               const isAppDir = page.match(/\/(page|route)$/);
               let addedMatchesToUrl = false;
 
@@ -534,10 +571,6 @@ export const getHandlerSource = (ctx: {
     .replaceAll(
       'process.env.__PRIVATE_RELATIVE_DIST_DIR',
       `"${ctx.projectRelativeDistDir}"`
-    )
-    .replaceAll(
-      'process.env.__PRIVATE_PRERENDER_FALLBACK_MAP',
-      JSON.stringify(ctx.prerenderFallbackFalseMap)
     )
     .replaceAll(
       'process.env.__PRIVATE_BASE_PATH',

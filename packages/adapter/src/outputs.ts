@@ -482,7 +482,6 @@ export async function handleNodeOutputs(
     projectDir,
     nextVersion,
     isMiddleware,
-    prerenderFallbackFalseMap,
     vercelOutputDir,
     disableAutomaticFetchInstrumentation = false,
   }: {
@@ -492,7 +491,6 @@ export async function handleNodeOutputs(
     projectDir: string;
     nextVersion: string;
     isMiddleware?: boolean;
-    prerenderFallbackFalseMap: Record<string, string[]>;
     vercelOutputDir: string;
     /** Set when the default tracing inject was compiled into the build. */
     disableAutomaticFetchInstrumentation?: boolean;
@@ -579,7 +577,6 @@ export async function handleNodeOutputs(
   // the launcher is the same for every function so only generate it once
   const handlerSource = getHandlerSource({
     projectRelativeDistDir: path.posix.relative(projectDir, distDir),
-    prerenderFallbackFalseMap,
     isMiddleware,
     nextConfig: config,
     nextEnvLoaderPathRelativeToProjectDir,
@@ -1131,7 +1128,6 @@ export async function handleMiddleware(
     repoRoot: string;
     projectDir: string;
     vercelOutputDir: string;
-    prerenderFallbackFalseMap: Record<string, string[]>;
     disableAutomaticFetchInstrumentation?: boolean;
   }
 ): Promise<RouteWithSrc[]> {
