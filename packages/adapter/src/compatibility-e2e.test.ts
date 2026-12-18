@@ -367,4 +367,82 @@ module.exports = {
     },
     150_000
   );
+
+  it('produces identical .next/output trees for a Pages Router i18n app with hyphenated locales, basePath, trailingSlash, and function rules', async () => {
+    const projectDir = await fs.mkdtemp(
+      path.join(workspaceRoot, '.adapter-e2e-i18n-')
+    );
+    tempDirs.push(projectDir);
+    await fs.mkdir(path.join(projectDir, 'pages/api'), { recursive: true });
+    await fs.writeFile(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ private: true })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'pages/index.js'),
+      'export default function Home() { return <h1>Home</h1>; }\n'
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'pages/404.js'),
+      'export default function NotFound() { return <h1>404</h1>; }\n'
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'pages/api/ping.js'),
+      'export default function handler(req, res) { res.status(200).json({ ok: true }); }\n'
+    );
+    const nextRequire = await setupProjectNodeModules(projectDir, 'next');
+    const adapterPath = await writeDualBuildAdapter(projectDir);
+    await fs.writeFile(
+      path.join(projectDir, 'next.config.js'),
+      `
+module.exports = {
+  basePath: '/portal',
+  trailingSlash: true,
+  i18n: {
+    locales: ['en-US', 'fr-CA', 'nl-NL'],
+    defaultLocale: 'en-US',
+    domains: [
+      { domain: 'fr.example.com', defaultLocale: 'fr-CA', locales: ['nl-NL'] },
+    ],
+  },
+  adapterPath: ${JSON.stringify(adapterPath)},
+  turbopack: { root: ${JSON.stringify(workspaceRoot)} },
+  experimental: { cpus: 2 },
+};
+`
+    );
+
+    await execFileAsync(
+      process.execPath,
+      [nextRequire.resolve('next/dist/bin/next'), 'build'],
+      {
+        cwd: projectDir,
+        env: {
+          ...process.env,
+          NEXT_TELEMETRY_DISABLED: '1',
+          NEXT_ADAPTER_VERCEL_CONFIG: JSON.stringify({
+            functions: {
+              'pages/api/**': { maxDuration: 25, memory: 1024 },
+              '#comment': { maxDuration: 5 },
+            },
+          }),
+        },
+        timeout: 120_000,
+        maxBuffer: 10 * 1024 * 1024,
+      }
+    ).catch((error) => {
+      throw new Error(`${error.stdout}\n${error.stderr}`, { cause: error });
+    });
+
+    const report = JSON.parse(
+      await fs.readFile(
+        path.join(projectDir, '.next/dual-parity-report.json'),
+        'utf8'
+      )
+    );
+    expect(report.passed).toBe(true);
+    expect(report.entries).toBeGreaterThan(5);
+    expect(report.functions).toBeGreaterThan(0);
+    expect(report.modifyConfigParityChecked).toBeGreaterThan(0);
+  }, 150_000);
 });

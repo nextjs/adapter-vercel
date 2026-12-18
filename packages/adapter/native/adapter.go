@@ -6,7 +6,30 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf16"
 )
+
+func sliceAfterPrefixLength(s, base string) string {
+	if base == "" {
+		return s
+	}
+	if strings.HasPrefix(s, base) {
+		return s[len(base):]
+	}
+	skip := len(utf16.Encode([]rune(base)))
+	units := 0
+	for idx, r := range s {
+		if units >= skip {
+			return s[idx:]
+		}
+		if r > 0xffff {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return ""
+}
 
 const maxHTMLLimitedBotsRegexBytes = 5120
 
@@ -176,11 +199,11 @@ func build(req request) {
 			if parent == nil {
 				panic(fmt.Errorf("missing parent output %v for prerender %s", o["parentOutputId"], name))
 			}
-			key := strings.TrimPrefix(str(parent["pathname"]), base)
+			key := sliceAfterPrefixLength(str(parent["pathname"]), base)
 			if a.fallbacks[key] == nil {
 				a.fallbackOrder = append(a.fallbackOrder, key)
 			}
-			a.fallbacks[key] = append(arr(a.fallbacks[key]), strings.TrimPrefix(name, base))
+			a.fallbacks[key] = append(arr(a.fallbacks[key]), sliceAfterPrefixLength(name, base))
 		}
 	}
 	middlewareRoutes := []any{}
@@ -244,10 +267,14 @@ func (a *adapter) routes(middleware []any) []any {
 	hasI18n := c["i18n"] != nil
 	trailing := truth(c["trailingSlash"])
 	locales := []string{}
+	errorLocales := []string{}
 	for _, l := range arr(i18n["locales"]) {
-		locales = append(locales, escapeRegexp(str(l)))
+		locale := str(l)
+		locales = append(locales, escapeRegexp(locale))
+		errorLocales = append(errorLocales, escapeStandardRegexp(locale))
 	}
 	localePattern := strings.Join(locales, "|")
+	errorLocalePattern := strings.Join(errorLocales, "|")
 	root := join("/", base)
 	prefix := join("/", base, "/")
 	defaultLocale := str(i18n["defaultLocale"])
@@ -309,7 +336,7 @@ func (a *adapter) routes(middleware []any) []any {
 	for _, code := range []int{404, 500} {
 		src := join("/", base, fmt.Sprint(code)+"/?")
 		if hasI18n {
-			src = prefix + "(?:" + localePattern + ")?[/]?" + fmt.Sprint(code) + "/?"
+			src = prefix + "(?:" + errorLocalePattern + ")?[/]?" + fmt.Sprint(code) + "/?"
 		}
 		r := object{"src": src, "status": code, "continue": true}
 		if code == 404 {
@@ -366,10 +393,12 @@ func (a *adapter) routes(middleware []any) []any {
 		n := pick(r, "has", "missing")
 		n["src"] = r["sourceRegex"]
 		setFrom(n, "dest", r, "destination")
-		source := join("/", base, str(r["source"]))
-		if a.goPathnames[source] || (!a.otherPathnames[source] && strings.HasSuffix(source, ".rsc") && a.goPathnames[strings.TrimSuffix(source, ".rsc")]) {
-			if destination, ok := n["dest"].(string); ok {
-				n["dest"] = removeGoRouteParams(destination)
+		if rawSource := str(r["source"]); rawSource != "" {
+			source := join("/", base, rawSource)
+			if a.goPathnames[source] || (!a.otherPathnames[source] && strings.HasSuffix(source, ".rsc") && a.goPathnames[strings.TrimSuffix(source, ".rsc")]) {
+				if destination, ok := n["dest"].(string); ok {
+					n["dest"] = removeGoRouteParams(destination)
+				}
 			}
 		}
 		n["check"] = true

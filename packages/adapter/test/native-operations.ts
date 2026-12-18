@@ -69,17 +69,22 @@ async function context(options: NativeContextOptions) {
     Object.entries(builderConfig.functions || {}).map(
       async ([pattern, values]) => {
         const expression = minimatch.makeRe(pattern);
-        if (!expression) {
-          throw new Error(`Invalid function pattern: ${pattern}`);
+        let options: Record<string, unknown> = {};
+        let error: string | undefined;
+        try {
+          options = await getLambdaOptionsFromFunction({
+            sourceFile: pattern,
+            config: { ...builderConfig, functions: { [pattern]: values } },
+          });
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
         }
         return {
           pattern,
-          regexp: expression.source,
+          regexp: expression ? expression.source : '',
           ...encodeFunctionPattern(pattern),
-          options: await getLambdaOptionsFromFunction({
-            sourceFile: pattern,
-            config: { ...builderConfig, functions: { [pattern]: values } },
-          }),
+          options,
+          ...(error ? { error } : {}),
         };
       }
     )

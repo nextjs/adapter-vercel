@@ -103,6 +103,7 @@ export function encodeOutputMaps(outputs: Outputs) {
     let fingerprint = 2166136261;
     for (const key of Object.keys(values)) {
       const value = values[key];
+      if (value === undefined) continue;
       const binding = valuesByKey.get(key);
       let index: number;
       if (!binding) {

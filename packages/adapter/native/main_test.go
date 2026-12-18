@@ -177,3 +177,50 @@ func TestPrerenderOnMissAndMetadataSourceLookup(t *testing.T) {
 		t.Fatalf("expected unresolved metadata route, got %q", got)
 	}
 }
+
+func TestDeterministicManifestCanonicalJSOrderingAndEncoding(t *testing.T) {
+	input := []byte(`{"b":1,"2":2,"1":3,"01":4,"float":1.0,"sci":1e2,"esc":"\u0061\/b","dup":1,"dup":2,"onMatchHeaders":[{"x":1}],"deploymentId":"dpl_1"}`)
+	got := string(deterministicManifest(input))
+	want := `{"1":3,"2":2,"b":1,"01":4,"float":1,"sci":100,"esc":"a/b","dup":2,"onMatchHeaders":[],"headers":[]}`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestJoinTrailingSlashAndEscapingAndUTF8Lossy(t *testing.T) {
+	if got := join("./", "/"); got != "./" {
+		t.Fatalf("join(./, /) = %q, want ./", got)
+	}
+	if got := join(".", "/"); got != "./" {
+		t.Fatalf("join(., /) = %q, want ./", got)
+	}
+	if got := join("", ""); got != "." {
+		t.Fatalf("join('', '') = %q, want .", got)
+	}
+	if got := escapeStandardRegexp(`en-US.a\-b`); got != `en-US\.a\\-b` {
+		t.Fatalf("escapeStandardRegexp = %q", got)
+	}
+	if got := escapeRegexp(`en-US`); got != `en\-US` {
+		t.Fatalf("escapeRegexp = %q", got)
+	}
+	if got := sliceAfterPrefixLength("/other/page", "/docs"); got != "r/page" {
+		t.Fatalf("sliceAfterPrefixLength = %q, want r/page", got)
+	}
+	// Maximal-subpart UTF-8 replacement matching Node.js Buffer.toString('utf8').
+	cases := []struct {
+		in   []byte
+		want string
+	}{
+		{[]byte{0xff}, "\uFFFD"},
+		{[]byte{0xff, 0xfe}, "\uFFFD\uFFFD"},
+		{[]byte{0xc3, 0x28}, "\uFFFD("},
+		{[]byte{0xe2, 0x82, 0x28}, "\uFFFD("},
+		{[]byte{0xf0, 0x90, 0x28, 0xbc}, "\uFFFD(\uFFFD"},
+		{[]byte("valid-é-😀"), "valid-é-😀"},
+	}
+	for _, tc := range cases {
+		if got := string(decodeUTF8Lossy(tc.in)); got != tc.want {
+			t.Fatalf("decodeUTF8Lossy(%x) = %x, want %x", tc.in, []byte(got), []byte(tc.want))
+		}
+	}
+}

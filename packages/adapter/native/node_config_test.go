@@ -16,8 +16,9 @@ func TestNodePrefixPreservesOptionsAndReservedFieldPrecedence(t *testing.T) {
 			check(json.Unmarshal([]byte(jsonText(base)), &defaults))
 			want := merge(options, defaults)
 			delete(want, "filePathMap")
-			if hasHashes {
-				delete(want, "fileHashes")
+			delete(want, "fileHashes")
+			if !middleware {
+				delete(want, "useWebApi")
 			}
 			var got object
 			check(json.Unmarshal([]byte(nodeConfigPrefix(jsonText(base), clone(options), middleware, hasHashes)), &got))

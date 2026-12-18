@@ -4,6 +4,11 @@ import { matchFunctionPatterns } from '../../test/native-operations';
 
 it('matches minimatch across globstars, negation, braces, dot segments and UTF-16 characters', () => {
   const patterns = [
+    '',
+    ' ',
+    '#comment',
+    '!',
+    '!!',
     '*',
     '**',
     '?',

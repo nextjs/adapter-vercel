@@ -74,3 +74,30 @@ func TestDecodeFramedRequestRejectsInvalidLengthsAndReferences(t *testing.T) {
 		}
 	}
 }
+
+func FuzzDecodeRequest(f *testing.F) {
+	valid := requestFrame(request{
+		Version:       3,
+		ProjectDir:    "/repo",
+		AssetBindings: [][2]string{{"a", "/repo/a"}},
+	}, [][]uint32{{0}, {}})
+	f.Add(valid)
+	f.Add([]byte(requestMagic))
+	f.Add([]byte(`{"version":2,"projectDir":"/repo"}`))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		req, err := decodeRequest(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		if req.Version == 3 {
+			for _, refs := range req.AssetMaps {
+				for _, id := range refs {
+					if uint64(id) >= uint64(len(req.AssetBindings)) {
+						t.Fatalf("out-of-bounds asset binding reference %d >= %d", id, len(req.AssetBindings))
+					}
+				}
+			}
+		}
+	})
+}

@@ -9,8 +9,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 func hash(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -55,55 +58,207 @@ func (a *adapter) staticFiles() {
 	}
 }
 
-// Preserve the original insertion order when rewriting a manifest which becomes
-// part of a content-addressed function. Go's map encoder otherwise changes its hash.
-func deterministicManifest(data []byte) []byte {
-	d := json.NewDecoder(bytes.NewReader(data))
+type orderedJSONObject struct {
+	keys   []string
+	values map[string]any
+}
+
+func parseJSArrayIndex(key string) (uint32, bool) {
+	if key == "" || (len(key) > 1 && key[0] == '0') {
+		return 0, false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < '0' || key[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(key, 10, 64)
+	if err != nil || n >= 0xffffffff {
+		return 0, false
+	}
+	return uint32(n), true
+}
+
+func decodeOrderedJSON(d *json.Decoder) any {
 	tok, err := d.Token()
 	check(err)
-	if tok != json.Delim('{') {
+	switch delim := tok.(type) {
+	case json.Delim:
+		switch delim {
+		case '{':
+			res := &orderedJSONObject{values: map[string]any{}}
+			for d.More() {
+				k, err := d.Token()
+				check(err)
+				key := k.(string)
+				val := decodeOrderedJSON(d)
+				if _, exists := res.values[key]; !exists {
+					res.keys = append(res.keys, key)
+				}
+				res.values[key] = val
+			}
+			_, err := d.Token() // '}'
+			check(err)
+			return res
+		case '[':
+			arr := []any{}
+			for d.More() {
+				arr = append(arr, decodeOrderedJSON(d))
+			}
+			_, err := d.Token() // ']'
+			check(err)
+			return arr
+		default:
+			panic(fmt.Errorf("unexpected JSON delimiter %q", delim))
+		}
+	default:
+		return tok
+	}
+}
+
+func encodeJSJSON(b *bytes.Buffer, v any) {
+	switch x := v.(type) {
+	case *orderedJSONObject:
+		type indexedKey struct {
+			index uint32
+			key   string
+		}
+		var indices []indexedKey
+		var others []string
+		for _, key := range x.keys {
+			if idx, ok := parseJSArrayIndex(key); ok {
+				indices = append(indices, indexedKey{idx, key})
+			} else {
+				others = append(others, key)
+			}
+		}
+		sort.Slice(indices, func(i, j int) bool { return indices[i].index < indices[j].index })
+		b.WriteByte('{')
+		first := true
+		for _, item := range indices {
+			if !first {
+				b.WriteByte(',')
+			}
+			first = false
+			b.WriteString(jsonText(item.key))
+			b.WriteByte(':')
+			encodeJSJSON(b, x.values[item.key])
+		}
+		for _, key := range others {
+			if !first {
+				b.WriteByte(',')
+			}
+			first = false
+			b.WriteString(jsonText(key))
+			b.WriteByte(':')
+			encodeJSJSON(b, x.values[key])
+		}
+		b.WriteByte('}')
+	case []any:
+		b.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			encodeJSJSON(b, item)
+		}
+		b.WriteByte(']')
+	default:
+		b.WriteString(jsonText(v))
+	}
+}
+
+// Preserve ECMAScript object key order and canonical number/string serialization
+// when rewriting routes-manifest.json so its SHA-256 matches JSON.stringify.
+func deterministicManifest(data []byte) []byte {
+	d := json.NewDecoder(bytes.NewReader(data))
+	root, ok := decodeOrderedJSON(d).(*orderedJSONObject)
+	if !ok {
 		panic("routes manifest must be an object")
 	}
-	type pair struct {
-		key   string
-		value json.RawMessage
-	}
-	pairs := []pair{}
-	seen := map[string]bool{}
-	for d.More() {
-		t, err := d.Token()
-		check(err)
-		key := t.(string)
-		var v json.RawMessage
-		check(d.Decode(&v))
-		seen[key] = true
-		if key == "deploymentId" {
-			continue
+	if _, has := root.values["deploymentId"]; has {
+		delete(root.values, "deploymentId")
+		filtered := root.keys[:0]
+		for _, key := range root.keys {
+			if key != "deploymentId" {
+				filtered = append(filtered, key)
+			}
 		}
-		if key == "headers" || key == "onMatchHeaders" {
-			v = json.RawMessage(`[]`)
-		}
-		var compact bytes.Buffer
-		check(json.Compact(&compact, v))
-		pairs = append(pairs, pair{key, compact.Bytes()})
+		root.keys = filtered
 	}
 	for _, key := range []string{"headers", "onMatchHeaders"} {
-		if !seen[key] {
-			pairs = append(pairs, pair{key, json.RawMessage(`[]`)})
+		if _, has := root.values[key]; !has {
+			root.keys = append(root.keys, key)
 		}
+		root.values[key] = []any{}
 	}
 	var b bytes.Buffer
-	b.WriteByte('{')
-	for i, p := range pairs {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(jsonText(p.key))
-		b.WriteByte(':')
-		b.Write(p.value)
-	}
-	b.WriteByte('}')
+	encodeJSJSON(&b, root)
 	return b.Bytes()
+}
+
+// Match Node.js fs.readFile(..., 'utf8') maximal-subpart U+FFFD replacement.
+func decodeUTF8Lossy(data []byte) []byte {
+	if utf8.Valid(data) {
+		return data
+	}
+	var out bytes.Buffer
+	out.Grow(len(data))
+	for i := 0; i < len(data); {
+		b0 := data[i]
+		if b0 < 0x80 {
+			out.WriteByte(b0)
+			i++
+			continue
+		}
+		if r, size := utf8.DecodeRune(data[i:]); r != utf8.RuneError || size != 1 {
+			out.Write(data[i : i+size])
+			i += size
+			continue
+		}
+		// Consume maximal valid prefix of an ill-formed UTF-8 sequence.
+		advance := 1
+		switch {
+		case b0 >= 0xC2 && b0 <= 0xDF:
+			advance = 1
+		case b0 == 0xE0:
+			if i+1 < len(data) && data[i+1] >= 0xA0 && data[i+1] <= 0xBF {
+				advance = 2
+			}
+		case (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF):
+			if i+1 < len(data) && data[i+1] >= 0x80 && data[i+1] <= 0xBF {
+				advance = 2
+			}
+		case b0 == 0xED:
+			if i+1 < len(data) && data[i+1] >= 0x80 && data[i+1] <= 0x9F {
+				advance = 2
+			}
+		case b0 == 0xF0:
+			if i+1 < len(data) && data[i+1] >= 0x90 && data[i+1] <= 0xBF {
+				advance = 2
+				if i+2 < len(data) && data[i+2] >= 0x80 && data[i+2] <= 0xBF {
+					advance = 3
+				}
+			}
+		case b0 >= 0xF1 && b0 <= 0xF3:
+			if i+1 < len(data) && data[i+1] >= 0x80 && data[i+1] <= 0xBF {
+				advance = 2
+				if i+2 < len(data) && data[i+2] >= 0x80 && data[i+2] <= 0xBF {
+					advance = 3
+				}
+			}
+		case b0 == 0xF4:
+			if i+1 < len(data) && data[i+1] >= 0x80 && data[i+1] <= 0x8F {
+				advance = 2
+				if i+2 < len(data) && data[i+2] >= 0x80 && data[i+2] <= 0xBF {
+					advance = 3
+				}
+			}
+		}
+		out.WriteString("\uFFFD")
+		i += advance
+	}
+	return out.Bytes()
 }
 
 func (a *adapter) fallbackJSON() string {
@@ -127,16 +282,18 @@ func (a *adapter) handler(middleware bool, envLoader string) []byte {
 		name = "middleware-handler.template.js"
 	}
 	source := string(read(filepath.Join(a.TemplatesDir, name)))
-	source = strings.ReplaceAll(source, jsonText("__GO_DIST_DIR__"), jsonText(rel(a.ProjectDir, a.DistDir)))
-	source = strings.ReplaceAll(source, jsonText("__GO_FALLBACKS__"), a.fallbackJSON())
 	config := a.ConfigJSON
 	if config == "" {
 		config = jsonText(a.Config)
 	}
-	source = strings.ReplaceAll(source, jsonText("__GO_CONFIG__"), config)
-	source = strings.ReplaceAll(source, jsonText("__GO_BASE_PATH__"), jsonText(str(a.Config["basePath"])))
-	source = strings.ReplaceAll(source, jsonText("__GO_ENV_LOADER__"), jsonText(envLoader))
-	return []byte(source)
+	replacer := strings.NewReplacer(
+		jsonText("__GO_DIST_DIR__"), jsonText(rel(a.ProjectDir, a.DistDir)),
+		jsonText("__GO_FALLBACKS__"), a.fallbackJSON(),
+		jsonText("__GO_CONFIG__"), config,
+		jsonText("__GO_BASE_PATH__"), jsonText(str(a.Config["basePath"])),
+		jsonText("__GO_ENV_LOADER__"), jsonText(envLoader),
+	)
+	return []byte(replacer.Replace(source))
 }
 
 func (a *adapter) nodeOutputs(outputs []any, middleware bool) {
@@ -291,7 +448,11 @@ type sourceFileResult struct {
 }
 
 func (a *adapter) findSourceFile(page string) string {
-	return sourceFile(a.ProjectDir, page, stringsFrom(a.Config["pageExtensions"]), a.sourceTypes, a.sourceRoot == filepath.Join(a.ProjectDir, "src"), true, true)
+	extensions := stringsFrom(a.Config["pageExtensions"])
+	if extensions == nil {
+		extensions = []string{}
+	}
+	return sourceFile(a.ProjectDir, page, extensions, a.sourceTypes, a.sourceRoot == filepath.Join(a.ProjectDir, "src"), true, true)
 }
 
 func (a *adapter) generatedOptions(source, name string) object {
@@ -305,10 +466,12 @@ func (a *adapter) generatedOptions(source, name string) object {
 		parent = filepath.Dir(parent)
 	}
 	p := filepath.Join(a.ProjectDir, parent, "config.json")
-	if !exists(p) {
+	data, err := os.ReadFile(p)
+	if err != nil {
 		return nil
 	}
-	cfg := readJSON(p)
+	var cfg object
+	check(json.Unmarshal(data, &cfg))
 	if step && cfg["steps"] != nil {
 		return obj(cfg["steps"])
 	}
@@ -329,6 +492,9 @@ func (a *adapter) functionOptions(source, name string) object {
 		}
 		if !matched {
 			continue
+		}
+		if rule.Error != "" {
+			panic(rule.Error)
 		}
 		o := clone(rule.Options)
 		return o
@@ -399,7 +565,7 @@ func (a *adapter) prerenders(outputs []any) {
 			body := []byte(state)
 			origin := str(obj(a.Routing["rsc"])["contentTypeHeader"])
 			if file != "" {
-				body = append(body, read(file)...)
+				body = append(body, decodeUTF8Lossy(read(file))...)
 				if path.Ext(name) != ".rsc" {
 					origin = "text/html; charset=utf-8"
 				}

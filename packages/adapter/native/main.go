@@ -46,8 +46,11 @@ type functionRule struct {
 	Pattern  string               `json:"pattern"`
 	Regexp   string               `json:"regexp"`
 	Options  object               `json:"options"`
+	Error    string               `json:"error,omitempty"`
 	Segments [][]*functionSegment `json:"segments,omitempty"`
 	Negate   bool                 `json:"negate,omitempty"`
+	Empty    bool                 `json:"empty,omitempty"`
+	Comment  bool                 `json:"comment,omitempty"`
 }
 
 type functionSegment struct {
@@ -240,7 +243,7 @@ func join(parts ...string) string {
 	}
 	trailing := strings.HasSuffix(s, "/")
 	s = path.Clean(s)
-	if trailing && s != "/" && s != "." {
+	if trailing && s != "/" {
 		s += "/"
 	}
 	return s

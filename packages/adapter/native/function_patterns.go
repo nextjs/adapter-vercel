@@ -18,6 +18,8 @@ type compiledSegment struct {
 type functionMatcher struct {
 	alternatives [][]compiledSegment
 	negate       bool
+	empty        bool
+	comment      bool
 	legacy       *regexp2.Regexp
 }
 
@@ -47,7 +49,10 @@ func compileFunctionMatcher(rule functionRule) functionMatcher {
 		r.MatchTimeout = time.Second
 		return r
 	}
-	m := functionMatcher{negate: rule.Negate}
+	m := functionMatcher{negate: rule.Negate, empty: rule.Empty, comment: rule.Comment}
+	if m.comment || m.empty {
+		return m
+	}
 	if rule.Segments == nil {
 		m.legacy = compile(rule.Regexp)
 		return m
@@ -73,6 +78,12 @@ var functionPathSeparator = regexp.MustCompile(`/+`)
 // Follow minimatch.matchOne over its already-parsed tokens, rather than its
 // lossy whole-path makeRe() conversion. Globstars never swallow dot segments.
 func (m functionMatcher) match(source string) (bool, error) {
+	if m.comment {
+		return false, nil
+	}
+	if m.empty {
+		return source == "", nil
+	}
 	if m.legacy != nil {
 		return matchJSRegexp(m.legacy, source)
 	}

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
@@ -83,6 +83,31 @@ function cpuCounters() {
   }
 }
 
+const PRODUCTION_ENV_FILES = [
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.production.local',
+];
+
+async function resolveNextEnvLoaderPathIfNeeded(
+  projectDir: string
+): Promise<string | undefined> {
+  const results = await Promise.all(
+    PRODUCTION_ENV_FILES.map((name) =>
+      lstat(path.join(projectDir, name))
+        .then((stat) => stat.isFile())
+        .catch(() => false)
+    )
+  );
+  if (!results.some(Boolean)) return undefined;
+  const projectRequire = createRequire(path.join(projectDir, 'package.json'));
+  const nextRequire = createRequire(
+    projectRequire.resolve('next/package.json')
+  );
+  return nextRequire.resolve('@next/env');
+}
+
 // Keep JavaScript-specific configuration and module resolution at the hook boundary.
 // All output traversal, routing, hashing and filesystem generation runs in the binary.
 const adapter: NextAdapter = {
@@ -111,38 +136,36 @@ const adapter: NextAdapter = {
     } = prefetchBinary('complete');
     const goOutputs = collectGoRouteOutputs(ctx.outputs);
     await withGoPackager(goOutputs.length > 0, async (packager) => {
-      const projectRequire = createRequire(
-        path.join(ctx.projectDir, 'package.json')
-      );
-      const nextRequire = createRequire(
-        projectRequire.resolve('next/package.json')
-      );
       const vercelConfig = JSON.parse(
         process.env.NEXT_ADAPTER_VERCEL_CONFIG || '{}'
       );
-      const nodeVersion = await getNodeVersion(
-        ctx.projectDir,
-        undefined,
-        vercelConfig,
-        {}
-      );
+      const [nodeVersion, nextEnvLoaderPath] = await Promise.all([
+        getNodeVersion(ctx.projectDir, undefined, vercelConfig, {}),
+        resolveNextEnvLoaderPathIfNeeded(ctx.projectDir),
+      ]);
       const functionRules = await Promise.all(
         Object.entries(vercelConfig.functions || {}).map(
           async ([pattern, options]) => {
             const expression = minimatch.makeRe(pattern);
-            if (!expression)
-              throw new Error(`Invalid function pattern: ${pattern}`);
             // Resolve shared platform policy once per rule, rather than once per
-            // output. The Go process performs matching and output generation.
-            const normalized = await getLambdaOptionsFromFunction({
-              sourceFile: pattern,
-              config: { ...vercelConfig, functions: { [pattern]: options } },
-            });
+            // output. Defer validation errors until a rule matches an output so
+            // unmatched rules retain TypeScript's lazy validation behavior.
+            let normalized: Record<string, unknown> = {};
+            let error: string | undefined;
+            try {
+              normalized = await getLambdaOptionsFromFunction({
+                sourceFile: pattern,
+                config: { ...vercelConfig, functions: { [pattern]: options } },
+              });
+            } catch (err) {
+              error = err instanceof Error ? err.message : String(err);
+            }
             return {
               pattern,
-              regexp: expression.source,
+              regexp: expression ? expression.source : '',
               ...encodeFunctionPattern(pattern),
               options: normalized,
+              ...(error ? { error } : {}),
             };
           }
         )
@@ -177,7 +200,7 @@ const adapter: NextAdapter = {
         disableAutomaticFetchInstrumentation: defaultTracingWasInjected(
           ctx.config
         ),
-        nextEnvLoaderPath: nextRequire.resolve('@next/env'),
+        nextEnvLoaderPath,
         templatesDir: path.join(__dirname, 'native-templates'),
         assetOrder: Object.fromEntries(
           functions

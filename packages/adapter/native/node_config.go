@@ -19,14 +19,8 @@ type nodeFunctionConfig struct {
 }
 
 func nodeConfigPrefix(base string, options object, middleware, hasHashes bool) string {
-	for _, name := range [...]string{"operationType", "framework", "handler", "runtime", "supportsMultiPayloads", "supportsResponseStreaming", "experimentalAllowBundling", "shouldDisableAutomaticFetchInstrumentation", "launcherType", "filePathMap"} {
+	for _, name := range [...]string{"operationType", "framework", "handler", "runtime", "supportsMultiPayloads", "supportsResponseStreaming", "experimentalAllowBundling", "shouldDisableAutomaticFetchInstrumentation", "launcherType", "filePathMap", "useWebApi", "fileHashes"} {
 		delete(options, name)
-	}
-	if middleware {
-		delete(options, "useWebApi")
-	}
-	if hasHashes {
-		delete(options, "fileHashes")
 	}
 	if len(options) == 0 {
 		return base

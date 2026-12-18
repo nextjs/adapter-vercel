@@ -111,3 +111,25 @@ it('transports shared hash identity without aliasing independent equal maps', ()
   expect(page.assetHashIdentity).toBe(alias.assetHashIdentity);
   expect(route.assetHashIdentity).toBeUndefined();
 });
+
+it('omits undefined entries when encoding assetsHashes like JSON.stringify', () => {
+  const encoded = encodeOutputMaps({
+    appPages: [
+      {
+        assets: { a: '/repo/a', b: '/repo/b' },
+        assetsHashes: {
+          a: 'hash-a',
+          b: undefined as unknown as string,
+        },
+      },
+    ],
+    appRoutes: [],
+    pages: [],
+    pagesApi: [],
+    middleware: undefined,
+  } as unknown as Outputs);
+  const hashMapId = encoded.outputs.appPages[0].assetHashMapId as number;
+  expect(
+    encoded.assetMaps[hashMapId].map((i) => encoded.assetBindings[i])
+  ).toEqual([['a', 'hash-a']]);
+});

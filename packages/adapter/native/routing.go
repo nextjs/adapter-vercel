@@ -12,6 +12,16 @@ func escapeRegexp(s string) string {
 	}
 	return b.String()
 }
+func escapeStandardRegexp(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(`.*+?^${}()|[]\`, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 func redirectStatus(v any) bool {
 	switch v {
 	case float64(301), float64(302), float64(303), float64(307), float64(308):
@@ -128,13 +138,19 @@ func userRoutes(routing object) (priority, redirects, headers, onMatch []any) {
 	}
 	for _, v := range arr(routing["onMatch"]) {
 		r := obj(v)
-		n := pick(r, "headers", "has", "missing")
-		n["src"] = r["sourceRegex"]
+		n := object{"src": r["sourceRegex"], "continue": true, "important": true}
 		if truth(r["destination"]) {
 			n["dest"] = r["destination"]
 		}
-		n["continue"] = true
-		n["important"] = true
+		if truth(r["headers"]) {
+			n["headers"] = r["headers"]
+		}
+		if truth(r["has"]) {
+			n["has"] = r["has"]
+		}
+		if truth(r["missing"]) {
+			n["missing"] = r["missing"]
+		}
 		onMatch = append(onMatch, n)
 	}
 	return
@@ -172,4 +188,4 @@ func dataRoutes(config object, buildID string, enabled, override, normalize bool
 	}
 	return out
 }
-func escapeDataBuildID(s string) string { return strings.ReplaceAll(escapeRegexp(s), `\-`, "-") }
+func escapeDataBuildID(s string) string { return escapeStandardRegexp(s) }
