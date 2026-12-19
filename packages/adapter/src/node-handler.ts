@@ -11,6 +11,7 @@ export const getHandlerSource = (ctx: {
   projectRelativeDistDir: string;
   prerenderFallbackFalseMap: Record<string, string[]>;
   isMiddleware?: boolean;
+  isPagesError?: boolean;
   nextConfig?: NextConfig;
   nextEnvLoaderPathRelativeToProjectDir?: string;
 }) =>
@@ -95,6 +96,8 @@ export const getHandlerSource = (ctx: {
             string[]
           >;
           const basePath = process.env.__PRIVATE_BASE_PATH as string;
+          const isPagesError = process.env
+            .__PRIVATE_IS_PAGES_ERROR as unknown as boolean;
 
           // - we need to process dynamic routes for matching
           // - we need to normalize _next/data, .rsc, segment prefetch to match
@@ -233,6 +236,15 @@ export const getHandlerSource = (ctx: {
             );
             urlPathname = normalizeResult.pathname;
             urlPathname = urlPathname.replace(/\/$/, '') || '/';
+
+            // Only the dedicated Pages Router error output can resolve this
+            // reserved page outside the public routes manifest.
+            if (isPagesError && urlPathname === '/_error') {
+              return {
+                matchedPathname: '/_error',
+                locale: normalizeResult.locale,
+              };
+            }
 
             const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
 
@@ -538,6 +550,10 @@ export const getHandlerSource = (ctx: {
     .replaceAll(
       'process.env.__PRIVATE_PRERENDER_FALLBACK_MAP',
       JSON.stringify(ctx.prerenderFallbackFalseMap)
+    )
+    .replaceAll(
+      'process.env.__PRIVATE_IS_PAGES_ERROR',
+      JSON.stringify(ctx.isPagesError ?? false)
     )
     .replaceAll(
       'process.env.__PRIVATE_BASE_PATH',

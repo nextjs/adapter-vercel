@@ -576,15 +576,24 @@ export async function handleNodeOutputs(
 
   const usesSrcDir = await usesSrcDirectory(projectDir);
 
-  // the launcher is the same for every function so only generate it once
-  const handlerSource = getHandlerSource({
+  // Keep ordinary functions on the shared launcher. The Pages Router error
+  // output uses a distinct launcher so it cannot dedupe with a catch-all.
+  const handlerContext = {
     projectRelativeDistDir: path.posix.relative(projectDir, distDir),
     prerenderFallbackFalseMap,
     isMiddleware,
     nextConfig: config,
     nextEnvLoaderPathRelativeToProjectDir,
-  });
-  const handlerSourceHash = sha256(handlerSource);
+  };
+  const sharedHandlerSource = getHandlerSource(handlerContext);
+  const sharedHandlerSourceHash = sha256(sharedHandlerSource);
+  const pagesErrorHandlerSource =
+    pagesErrorOutput?.type === AdapterOutputType.PAGES
+      ? getHandlerSource({ ...handlerContext, isPagesError: true })
+      : undefined;
+  const pagesErrorHandlerSourceHash = pagesErrorHandlerSource
+    ? sha256(pagesErrorHandlerSource)
+    : undefined;
   const handlerRelativePath = path.posix.join(
     handlerRelativeDir,
     '___next_launcher.cjs'
@@ -659,12 +668,19 @@ export async function handleNodeOutputs(
         filesHashes[routesManifestRelativePath] = routesManifestHash;
       }
 
+      const isPagesError = output === pagesErrorOutput;
       const handlerAbsolutePath = path.join(functionDir, handlerRelativePath);
       // creates functionDir as well
       await ensureDir(path.dirname(handlerAbsolutePath));
-      await writeIfNotExists(handlerAbsolutePath, handlerSource);
+      await writeIfNotExists(
+        handlerAbsolutePath,
+        (isPagesError ? pagesErrorHandlerSource : undefined) ??
+          sharedHandlerSource
+      );
       if (filesHashes) {
-        filesHashes[handlerRelativePath] = handlerSourceHash;
+        filesHashes[handlerRelativePath] =
+          (isPagesError ? pagesErrorHandlerSourceHash : undefined) ??
+          sharedHandlerSourceHash;
       }
 
       const operationType =
