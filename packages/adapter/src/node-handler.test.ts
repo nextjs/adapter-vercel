@@ -579,3 +579,246 @@ describe('node handler basePath without x-matched-path', () => {
     expect(invocation.entry).toBe(`${basePath}-archive/route`);
   });
 });
+
+describe('node handler hot-path matching and caching', () => {
+  const originalCwd = process.cwd();
+  const originalNodeEnv = process.env.NODE_ENV;
+  const projectDirs: string[] = [];
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+
+    if (originalNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = originalNodeEnv;
+    }
+
+    await Promise.all(
+      projectDirs
+        .splice(0)
+        .map((projectDir) =>
+          fs.rm(projectDir, { recursive: true, force: true })
+        )
+    );
+  });
+
+  it('decodes non-ASCII mojibake x-matched-path headers and preserves ASCII fast path', async () => {
+    const projectDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adapter-node-handler-utf8-')
+    );
+    projectDirs.push(projectDir);
+
+    const distDir = path.join(projectDir, '.next');
+    const utf8Route = '/café';
+    const asciiRoute = '/api/health';
+
+    await fs.mkdir(path.join(distDir, 'server', 'app', utf8Route), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(distDir, 'server', 'app', asciiRoute), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
+      recursive: true,
+    });
+
+    await fs.writeFile(
+      path.join(distDir, 'routes-manifest.json'),
+      JSON.stringify({
+        staticRoutes: [
+          { page: utf8Route, regex: '^/café(?:/)?$' },
+          { page: asciiRoute, regex: '^/api/health(?:/)?$' },
+        ],
+        dynamicRoutes: [],
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'app-path-routes-manifest.json'),
+      JSON.stringify({
+        [`${utf8Route}/route`]: utf8Route,
+        [`${asciiRoute}/route`]: asciiRoute,
+      })
+    );
+
+    for (const r of [utf8Route, asciiRoute]) {
+      await fs.writeFile(
+        path.join(distDir, 'server', 'app', r, 'route.js'),
+        `let calls = 0;
+        module.exports.handler = async (_req, res) => {
+          calls++;
+          res.statusCode = 200;
+          res.end(JSON.stringify({ route: ${JSON.stringify(r)}, calls }));
+        };`
+      );
+    }
+
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'package.json'),
+      JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'setup-node-env.js'),
+      ''
+    );
+
+    const launcherPath = path.join(projectDir, 'launcher.cjs');
+    await fs.writeFile(
+      launcherPath,
+      getHandlerSource({
+        projectRelativeDistDir: '.next',
+        prerenderFallbackFalseMap: {},
+        nextConfig: {},
+      })
+    );
+
+    const launcher = require(launcherPath) as LauncherModule;
+
+    async function call(url: string, matchedPath: string) {
+      const response = {
+        statusCode: 0,
+        body: undefined as string | undefined,
+        setHeader() {},
+        end(body?: string) {
+          this.body = body;
+        },
+      };
+      await launcher(
+        {
+          url,
+          method: 'GET',
+          headers: { host: 'example.test', 'x-matched-path': matchedPath },
+        },
+        response,
+        {}
+      );
+      expect(response.statusCode).toBe(200);
+      if (response.body === undefined) {
+        throw new Error('The route stub did not write a response body.');
+      }
+      return JSON.parse(response.body) as { route: string; calls: number };
+    }
+
+    // Encode UTF-8 bytes of "/café" as Latin-1 mojibake (how Node HTTP/1 headers arrive)
+    const mojibakeUtf8 = Buffer.from(utf8Route, 'utf8').toString('latin1');
+    expect(await call('/caf%C3%A9', mojibakeUtf8)).toEqual({
+      route: utf8Route,
+      calls: 1,
+    });
+    expect(await call('/api/health', asciiRoute)).toEqual({
+      route: asciiRoute,
+      calls: 1,
+    });
+    expect(await call('/api/health', asciiRoute)).toEqual({
+      route: asciiRoute,
+      calls: 2,
+    });
+  });
+
+  it('respects prerenderFallbackFalseMap when falling through to regex matching', async () => {
+    const projectDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adapter-node-handler-fallback-false-')
+    );
+    projectDirs.push(projectDir);
+
+    const distDir = path.join(projectDir, '.next');
+    await fs.mkdir(path.join(distDir, 'server', 'app', 'items', '[id]'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(distDir, 'server', 'app', '[...slug]'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
+      recursive: true,
+    });
+
+    await fs.writeFile(
+      path.join(distDir, 'routes-manifest.json'),
+      JSON.stringify({
+        staticRoutes: [],
+        dynamicRoutes: [
+          {
+            page: '/items/[id]',
+            regex: '^/items/([^/]+?)(?:/)?$',
+            namedRegex: '^/items/(?<nxtPid>[^/]+?)(?:/)?$',
+            routeKeys: { nxtPid: 'nxtPid' },
+          },
+          {
+            page: '/[...slug]',
+            regex: '^/(.+?)(?:/)?$',
+            namedRegex: '^/(?<nxtPslug>.+?)(?:/)?$',
+            routeKeys: { nxtPslug: 'nxtPslug' },
+          },
+        ],
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'app-path-routes-manifest.json'),
+      JSON.stringify({
+        '/items/[id]/route': '/items/[id]',
+        '/[...slug]/route': '/[...slug]',
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', 'items', '[id]', 'route.js'),
+      `module.exports.handler = async (_req, res) => {
+        res.statusCode = 200;
+        res.end('items');
+      };`
+    );
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', '[...slug]', 'route.js'),
+      `module.exports.handler = async (_req, res) => {
+        res.statusCode = 200;
+        res.end('catchall');
+      };`
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'package.json'),
+      JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'setup-node-env.js'),
+      ''
+    );
+
+    const launcherPath = path.join(projectDir, 'launcher.cjs');
+    await fs.writeFile(
+      launcherPath,
+      getHandlerSource({
+        projectRelativeDistDir: '.next',
+        prerenderFallbackFalseMap: {
+          '/items/[id]': ['/items/allowed'],
+        },
+        nextConfig: {},
+      })
+    );
+
+    const launcher = require(launcherPath) as LauncherModule;
+
+    async function call(pathname: string) {
+      const response = {
+        statusCode: 0,
+        body: undefined as string | undefined,
+        setHeader() {},
+        end(body?: string) {
+          this.body = body;
+        },
+      };
+      await launcher(
+        {
+          url: pathname,
+          method: 'GET',
+          headers: { host: 'example.test', 'x-matched-path': pathname },
+        },
+        response,
+        {}
+      );
+      expect(response.statusCode).toBe(200);
+      return response.body;
+    }
+
+    expect(await call('/items/allowed')).toBe('items');
+    expect(await call('/items/blocked')).toBe('catchall');
+  });
+});
