@@ -1058,6 +1058,7 @@ const myAdapter: NextAdapter = {
               dest: path.posix.join('/', config.basePath, '/$nextLocale/500'),
               status: 500,
               caseSensitive: true,
+              headers: { 'x-next-error-status': '500' },
             },
             {
               src: path.posix.join('/', config.basePath, '.*'),
@@ -1067,6 +1068,7 @@ const myAdapter: NextAdapter = {
                 `/${config.i18n.defaultLocale}/500`
               ),
               status: 500,
+              headers: { 'x-next-error-status': '500' },
             },
           ]
         : [
@@ -1085,6 +1087,7 @@ const myAdapter: NextAdapter = {
                 has500Output ? '/500' : '/_error'
               ),
               status: 500,
+              headers: { 'x-next-error-status': '500' },
             },
           ]),
     ] satisfies (RouteWithSrc | Route)[];
