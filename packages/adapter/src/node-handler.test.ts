@@ -770,10 +770,42 @@ describe('node handler hot-path matching and caching', () => {
       route: asciiRoute,
       calls: 1,
     });
-    expect(await call('/api/health', asciiRoute)).toEqual({
-      route: asciiRoute,
-      calls: 2,
-    });
+
+    // Clear Node's require cache and remove the route file so the second call
+    // can only succeed via the launcher's loadedModules cache.
+    const asciiRouteFile = path.join(
+      distDir,
+      'server',
+      'app',
+      asciiRoute,
+      'route.js'
+    );
+    delete require.cache[require.resolve(asciiRouteFile)];
+    await fs.rm(asciiRouteFile);
+
+    // Also confirm the warm cached dispatch skips the extra await microtask hop.
+    const warmResponse = {
+      statusCode: 0,
+      body: undefined as string | undefined,
+      setHeader() {},
+      end(body?: string) {
+        this.body = body;
+      },
+    };
+    const warmPending = launcher(
+      {
+        url: '/api/health',
+        method: 'GET',
+        headers: { host: 'example.test', 'x-matched-path': asciiRoute },
+      },
+      warmResponse,
+      {}
+    );
+    expect(warmResponse.body).toBe(
+      JSON.stringify({ route: asciiRoute, calls: 2 })
+    );
+    await warmPending;
+    expect(warmResponse.statusCode).toBe(200);
   });
 
   it('respects prerenderFallbackFalseMap when falling through to regex matching', async () => {
@@ -1133,5 +1165,168 @@ describe('node handler hot-path matching and caching', () => {
       delete (globalThis as { __testLoadedModules?: unknown })
         .__testLoadedModules;
     }
+  });
+
+  it('normalizes .rsc suffixes, i18n locales, trailing slashes, and /_next/data paths', async () => {
+    const projectDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adapter-node-handler-normalization-')
+    );
+    projectDirs.push(projectDir);
+
+    const distDir = path.join(projectDir, '.next');
+    const routes = ['/', '/foo', '/foo.rsc-other', '/items/[id]', '/[...slug]'];
+    const appManifest: Record<string, string> = {};
+
+    for (const r of routes) {
+      const entry = r === '/' ? '/page' : `${r}/page`;
+      appManifest[entry] = r;
+      const entryFile = path.join(distDir, 'server', 'app', `${entry}.js`);
+      await fs.mkdir(path.dirname(entryFile), { recursive: true });
+      await fs.writeFile(
+        entryFile,
+        `module.exports.handler = async (_req, res, ctx) => {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ route: ${JSON.stringify(r)}, locale: ctx.requestMeta.locale }));
+        };`
+      );
+    }
+
+    await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(distDir, 'routes-manifest.json'),
+      JSON.stringify({
+        staticRoutes: [
+          { page: '/', regex: '^/(?:/)?$' },
+          { page: '/foo', regex: '^/foo(?:/)?$' },
+          { page: '/foo.rsc-other', regex: '^/foo\\.rsc-other(?:/)?$' },
+        ],
+        dynamicRoutes: [
+          {
+            page: '/items/[id]',
+            regex: '^/items/([^/]+?)(?:/)?$',
+            namedRegex: '^/items/(?<nxtPid>[^/]+?)(?:/)?$',
+            routeKeys: { nxtPid: 'nxtPid' },
+          },
+          {
+            page: '/[...slug]',
+            regex: '^/(.+?)(?:/)?$',
+            namedRegex: '^/(?<nxtPslug>.+?)(?:/)?$',
+            routeKeys: { nxtPslug: 'nxtPslug' },
+          },
+        ],
+        i18n: {
+          locales: ['en-US', 'fr'],
+          defaultLocale: 'en-US',
+        },
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'app-path-routes-manifest.json'),
+      JSON.stringify(appManifest)
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'package.json'),
+      JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'setup-node-env.js'),
+      ''
+    );
+
+    const launcherPath = path.join(projectDir, 'launcher.cjs');
+    await fs.writeFile(
+      launcherPath,
+      getHandlerSource({
+        projectRelativeDistDir: '.next',
+        prerenderFallbackFalseMap: {
+          '/items/[id]': ['/items/en-only', '/fr/items/fr-only'],
+        },
+        nextConfig: {},
+      })
+    );
+
+    const launcher = require(launcherPath) as LauncherModule;
+
+    async function call(matchedPath: string) {
+      const response = {
+        statusCode: 0,
+        body: undefined as string | undefined,
+        setHeader() {},
+        end(body?: string) {
+          this.body = body;
+        },
+      };
+      await launcher(
+        {
+          url: '/',
+          method: 'GET',
+          headers: { host: 'example.test', 'x-matched-path': matchedPath },
+        },
+        response,
+        {}
+      );
+      expect(response.statusCode).toBe(200);
+      if (response.body === undefined) {
+        throw new Error('The route stub did not write a response body.');
+      }
+      return JSON.parse(response.body) as { route: string; locale?: string };
+    }
+
+    // .rsc and segment prefetch suffix normalization
+    expect(await call('/foo.rsc')).toEqual({ route: '/foo' });
+    expect(await call('/foo.segments/x.segment.rsc')).toEqual({
+      route: '/foo',
+    });
+    expect(await call('/foo.segments/a/b.segment.rsc')).toEqual({
+      route: '/foo',
+    });
+    expect(await call('/foo.rsc.segments/x.segment.rsc')).toEqual({
+      route: '/foo',
+    });
+    expect(await call('/.rsc')).toEqual({ route: '/' });
+    expect(await call('/foo.rsc-other')).toEqual({ route: '/foo.rsc-other' });
+
+    // Trailing slash and empty pathname normalization
+    expect(await call('/foo/')).toEqual({ route: '/foo' });
+    expect(await call('/')).toEqual({ route: '/' });
+    expect(await call('//')).toEqual({ route: '/' });
+    expect(await call('')).toEqual({ route: '/' });
+
+    // i18n locale stripping via precomputed lowercasedLocales
+    expect(await call('/en-us/foo')).toEqual({
+      route: '/foo',
+      locale: 'en-US',
+    });
+    expect(await call('/EN-US/foo/')).toEqual({
+      route: '/foo',
+      locale: 'en-US',
+    });
+    expect(await call('/fr/foo.rsc')).toEqual({ route: '/foo', locale: 'fr' });
+    expect(await call('/fr/foo.segments/nav.segment.rsc')).toEqual({
+      route: '/foo',
+      locale: 'fr',
+    });
+    expect(await call('/fr')).toEqual({ route: '/', locale: 'fr' });
+    expect(await call('/fr/')).toEqual({ route: '/', locale: 'fr' });
+    expect(await call('/fr/items/fr-only.rsc')).toEqual({
+      route: '/items/[id]',
+      locale: 'fr',
+    });
+    expect(await call('/fr/items/blocked')).toEqual({
+      route: '/[...slug]',
+      locale: 'fr',
+    });
+    expect(await call('/de/foo')).toEqual({ route: '/[...slug]' });
+
+    // /_next/data normalization combined with /index.json and i18n
+    expect(await call('/_next/data/build-id/index.json')).toEqual({
+      route: '/',
+    });
+    expect(await call('/_next/data/build-id/en-us/foo.json')).toEqual({
+      route: '/foo',
+      locale: 'en-US',
+    });
   });
 });
