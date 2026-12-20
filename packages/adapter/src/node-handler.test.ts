@@ -418,6 +418,67 @@ describe('node handler proxy loading', () => {
       'async proxy failed to load'
     );
   });
+
+  it('does not poison proxy cache on missing handler and observes exports.handler updates', async () => {
+    const loadLauncher = await setupProxy(
+      `const exp = {};
+      module.exports = exp;
+      globalThis.__setProxyHandler = (fn) => { exp.handler = fn; };`
+    );
+
+    const handler = loadLauncher();
+    const setProxyHandler = (
+      globalThis as {
+        __setProxyHandler?: (fn: () => Promise<Response>) => void;
+      }
+    ).__setProxyHandler;
+
+    try {
+      await expect(
+        handler(new Request('https://example.test/'))
+      ).rejects.toThrow(TypeError);
+
+      setProxyHandler?.(async () => new Response('v1'));
+      expect(
+        await (await handler(new Request('https://example.test/'))).text()
+      ).toBe('v1');
+
+      setProxyHandler?.(async () => new Response('v2'));
+      expect(
+        await (await handler(new Request('https://example.test/'))).text()
+      ).toBe('v2');
+    } finally {
+      delete (globalThis as { __setProxyHandler?: unknown }).__setProxyHandler;
+    }
+  });
+
+  it('reads .then only once when resolving a thenable proxy module', async () => {
+    const loadLauncher = await setupProxy(
+      `let initDone = false;
+      let requestReads = 0;
+      module.exports = {
+        get then() {
+          if (!initDone) {
+            initDone = true;
+            return undefined;
+          }
+          requestReads++;
+          if (requestReads === 1) {
+            return (resolve) => resolve({ handler: async () => new Response('thenable-ok') });
+          }
+          return undefined;
+        },
+      };`
+    );
+
+    const handler = loadLauncher();
+    expect(
+      await (await handler(new Request('https://example.test/'))).text()
+    ).toBe('thenable-ok');
+    expect(
+      await (await handler(new Request('https://example.test/'))).text()
+    ).toBe('thenable-ok');
+  });
 });
 
 describe('node handler basePath without x-matched-path', () => {
@@ -820,5 +881,257 @@ describe('node handler hot-path matching and caching', () => {
 
     expect(await call('/items/allowed')).toBe('items');
     expect(await call('/items/blocked')).toBe('catchall');
+  });
+
+  it('matches /index to static root route and ignores null prerenderFallbackFalseMap entries', async () => {
+    const projectDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adapter-node-handler-index-nullfb-')
+    );
+    projectDirs.push(projectDir);
+
+    const distDir = path.join(projectDir, '.next');
+    await fs.mkdir(path.join(distDir, 'server', 'app', 'items', '[id]'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(distDir, 'server', 'app', '[...slug]'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
+      recursive: true,
+    });
+
+    await fs.writeFile(
+      path.join(distDir, 'routes-manifest.json'),
+      JSON.stringify({
+        staticRoutes: [{ page: '/', regex: '^/(?:/)?$' }],
+        dynamicRoutes: [
+          {
+            page: '/items/[id]',
+            regex: '^/items/([^/]+?)(?:/)?$',
+            namedRegex: '^/items/(?<nxtPid>[^/]+?)(?:/)?$',
+            routeKeys: { nxtPid: 'nxtPid' },
+          },
+          {
+            page: '/[...slug]',
+            regex: '^/(.+?)(?:/)?$',
+            namedRegex: '^/(?<nxtPslug>.+?)(?:/)?$',
+            routeKeys: { nxtPslug: 'nxtPslug' },
+          },
+        ],
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'app-path-routes-manifest.json'),
+      JSON.stringify({
+        '/page': '/',
+        '/items/[id]/route': '/items/[id]',
+        '/[...slug]/route': '/[...slug]',
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', 'page.js'),
+      `module.exports.handler = async (_req, res) => { res.statusCode = 200; res.end('root'); };`
+    );
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', 'items', '[id]', 'route.js'),
+      `module.exports.handler = async (_req, res) => { res.statusCode = 200; res.end('items'); };`
+    );
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', '[...slug]', 'route.js'),
+      `module.exports.handler = async (_req, res) => { res.statusCode = 200; res.end('catchall'); };`
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'package.json'),
+      JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'setup-node-env.js'),
+      ''
+    );
+
+    const launcherPath = path.join(projectDir, 'launcher.cjs');
+    await fs.writeFile(
+      launcherPath,
+      getHandlerSource({
+        projectRelativeDistDir: '.next',
+        prerenderFallbackFalseMap: {
+          '/items/[id]': null as unknown as string[],
+        },
+        nextConfig: {},
+      })
+    );
+
+    const launcher = require(launcherPath) as LauncherModule;
+
+    async function call(pathname: string) {
+      const response = {
+        statusCode: 0,
+        body: undefined as string | undefined,
+        setHeader() {},
+        end(body?: string) {
+          this.body = body;
+        },
+      };
+      await launcher(
+        {
+          url: pathname,
+          method: 'GET',
+          headers: { host: 'example.test', 'x-matched-path': pathname },
+        },
+        response,
+        {}
+      );
+      expect(response.statusCode).toBe(200);
+      return response.body;
+    }
+
+    expect(await call('/index')).toBe('root');
+    expect(await call('/items/anything')).toBe('items');
+  });
+
+  it('does not grow loadedModules on unnormalized fallback paths or cache invalid route exports', async () => {
+    const projectDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adapter-node-handler-cache-safety-')
+    );
+    projectDirs.push(projectDir);
+
+    const distDir = path.join(projectDir, '.next');
+    await fs.mkdir(path.join(distDir, 'server', 'app', 'api', 'health'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(distDir, 'server', 'app', 'flaky'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(distDir, 'server', 'app', 'thenable'), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
+      recursive: true,
+    });
+
+    await fs.writeFile(
+      path.join(distDir, 'routes-manifest.json'),
+      JSON.stringify({
+        staticRoutes: [
+          { page: '/api/health', regex: '^/api/health(?:/)?$' },
+          { page: '/flaky', regex: '^/flaky(?:/)?$' },
+          { page: '/thenable', regex: '^/thenable(?:/)?$' },
+        ],
+        dynamicRoutes: [],
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'app-path-routes-manifest.json'),
+      JSON.stringify({
+        '/api/health/route': '/api/health',
+        '/flaky/route': '/flaky',
+        '/thenable/route': '/thenable',
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', 'api', 'health', 'route.js'),
+      `module.exports.handler = async (_req, res) => { res.statusCode = 200; res.end('ok'); };`
+    );
+    const flakyRouteFile = path.join(
+      distDir,
+      'server',
+      'app',
+      'flaky',
+      'route.js'
+    );
+    await fs.writeFile(flakyRouteFile, `module.exports = {};`);
+    await fs.writeFile(
+      path.join(distDir, 'server', 'app', 'thenable', 'route.js'),
+      `let reads = 0;
+      module.exports = {
+        get then() {
+          reads++;
+          if (reads === 1) {
+            return (resolve) => resolve({
+              handler: async (_req, res) => { res.statusCode = 200; res.end('thenable-route'); },
+            });
+          }
+          return undefined;
+        },
+      };`
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'package.json'),
+      JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'setup-node-env.js'),
+      ''
+    );
+
+    const launcherSource = getHandlerSource({
+      projectRelativeDistDir: '.next',
+      prerenderFallbackFalseMap: {},
+      nextConfig: {},
+    }).replace(
+      /const loadedModules = (?:\/\* @__PURE__ \*\/ )?new Map\(\);/,
+      'const loadedModules = new Map(); globalThis.__testLoadedModules = loadedModules;'
+    );
+    const launcherPath = path.join(projectDir, 'launcher.cjs');
+    await fs.writeFile(launcherPath, launcherSource);
+
+    const launcher = require(launcherPath) as LauncherModule;
+
+    async function call(url: string, matchedPath?: string) {
+      const response = {
+        statusCode: 0,
+        body: undefined as string | undefined,
+        setHeader() {},
+        end(body?: string) {
+          this.body = body;
+        },
+      };
+      const headers: Record<string, string> = { host: 'example.test' };
+      if (matchedPath !== undefined) {
+        headers['x-matched-path'] = matchedPath;
+      }
+      await launcher({ url, method: 'GET', headers }, response, {});
+      return response;
+    }
+
+    try {
+      // Manifest-matched route is cached once.
+      expect((await call('/api/health', '/api/health')).body).toBe('ok');
+      const loadedModules = (
+        globalThis as { __testLoadedModules?: Map<string, unknown> }
+      ).__testLoadedModules;
+      expect(loadedModules?.size).toBe(1);
+
+      // Unnormalized fallback aliases still serve 200 without growing loadedModules.
+      expect((await call('/api///health/route')).body).toBe('ok');
+      expect((await call('/api////health/route')).body).toBe('ok');
+      expect((await call('/api/health', '/seg/../api/health/route')).body).toBe(
+        'ok'
+      );
+      expect(loadedModules?.size).toBe(1);
+
+      // Invalid module export without handler is not cached and recovers once fixed.
+      await expect(call('/flaky', '/flaky')).rejects.toThrow(TypeError);
+      expect(loadedModules?.size).toBe(1);
+      delete require.cache[require.resolve(flakyRouteFile)];
+      await fs.writeFile(
+        flakyRouteFile,
+        `module.exports.handler = async (_req, res) => { res.statusCode = 200; res.end('recovered'); };`
+      );
+      expect((await call('/flaky', '/flaky')).body).toBe('recovered');
+      expect(loadedModules?.size).toBe(2);
+
+      // One-shot thenable route reads .then only once and caches resolved module.
+      expect((await call('/thenable', '/thenable')).body).toBe(
+        'thenable-route'
+      );
+      expect((await call('/thenable', '/thenable')).body).toBe(
+        'thenable-route'
+      );
+      expect(loadedModules?.size).toBe(3);
+    } finally {
+      delete (globalThis as { __testLoadedModules?: unknown })
+        .__testLoadedModules;
+    }
   });
 });

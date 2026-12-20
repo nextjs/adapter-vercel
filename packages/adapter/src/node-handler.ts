@@ -58,16 +58,20 @@ export const getHandlerSource = (ctx: {
             return fromSymbol[SYMBOL_FOR_REQ_CONTEXT]?.get?.() ?? {};
           }
 
+          type MiddlewareHandler = (
+            request: Request,
+            ctx: {
+              waitUntil?: (promise: Promise<unknown>) => void;
+              requestMeta: { relativeProjectDir: string };
+            }
+          ) => Promise<Response>;
+
+          type LoadedMiddlewareModule =
+            | MiddlewareHandler
+            | { handler?: MiddlewareHandler };
+
           const middlewareModulePath = `./${path.posix.join(relativeDistDir, 'server', 'middleware.js')}`;
-          let cachedMiddlewareHandler:
-            | ((
-                request: Request,
-                ctx: {
-                  waitUntil?: (promise: Promise<unknown>) => void;
-                  requestMeta: { relativeProjectDir: string };
-                }
-              ) => Promise<Response>)
-            | undefined;
+          let cachedMiddlewareModule: LoadedMiddlewareModule | undefined;
 
           // Every request to this function runs the proxy, so load it while
           // the function initializes instead of during the first request.
@@ -78,14 +82,31 @@ export const getHandlerSource = (ctx: {
           } catch (_) {}
 
           return async function handler(request: Request): Promise<Response> {
-            let middlewareHandler = cachedMiddlewareHandler;
-            if (!middlewareHandler) {
+            let middlewareHandler: MiddlewareHandler;
+            if (cachedMiddlewareModule) {
+              middlewareHandler = ((
+                cachedMiddlewareModule as { handler?: MiddlewareHandler }
+              ).handler || cachedMiddlewareModule) as MiddlewareHandler;
+            } else {
               const loaded = require(middlewareModulePath);
-              const resolved =
-                typeof loaded?.then === 'function' ? await loaded : loaded;
-              const resolvedHandler = (resolved.handler ||
-                resolved) as NonNullable<typeof cachedMiddlewareHandler>;
-              cachedMiddlewareHandler = resolvedHandler;
+              const then =
+                loaded !== null &&
+                (typeof loaded === 'object' || typeof loaded === 'function')
+                  ? loaded.then
+                  : undefined;
+              const resolved = (
+                typeof then === 'function'
+                  ? await new Promise((resolve, reject) => {
+                      then.call(loaded, resolve, reject);
+                    })
+                  : loaded
+              ) as LoadedMiddlewareModule;
+              const resolvedHandler = ((
+                resolved as { handler?: MiddlewareHandler }
+              ).handler || resolved) as MiddlewareHandler;
+              if (typeof resolvedHandler === 'function') {
+                cachedMiddlewareModule = resolved;
+              }
               middlewareHandler = resolvedHandler;
             }
 
@@ -130,22 +151,10 @@ export const getHandlerSource = (ctx: {
             `./${path.posix.join(relativeDistDir, 'routes-manifest.json')}`
           ) as RoutesManifest;
 
-          const matchOperatorsRegex = /[|\\{}()[\]^$+*?.-]/g;
-
-          function escapeStringRegexp(str: string): string {
-            return str.replace(matchOperatorsRegex, '\\$&');
-          }
-
           const dynamicRoutes = dynamicRoutesRaw.map((item) => {
             return {
               ...item,
               namedRegex: new RegExp(item.namedRegex || item.regex),
-            };
-          });
-          const staticRoutes = staticRoutesRaw.map((route) => {
-            return {
-              ...route,
-              namedRegex: new RegExp(`^${escapeStringRegexp(route.page)}$`),
             };
           });
 
@@ -173,9 +182,20 @@ export const getHandlerSource = (ctx: {
             {} as Record<string, string>
           );
 
-          const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
           const exactRouteMap = new Map<string, string>();
-          for (const route of combinedRoutes) {
+          let rootStaticRoute: (typeof staticRoutesRaw)[number] | undefined;
+          for (const route of staticRoutesRaw) {
+            if (!rootStaticRoute && route.page === '/') {
+              rootStaticRoute = route;
+            }
+            if (!exactRouteMap.has(route.page)) {
+              exactRouteMap.set(
+                route.page,
+                inversedAppRoutesManifest[route.page] || route.page
+              );
+            }
+          }
+          for (const route of dynamicRoutes) {
             if (!exactRouteMap.has(route.page)) {
               exactRouteMap.set(
                 route.page,
@@ -184,26 +204,40 @@ export const getHandlerSource = (ctx: {
             }
           }
 
-          const prerenderFallbackFalseSets = new Map<string, Set<string>>();
-          for (const [routePage, paths] of Object.entries(
-            prerenderFallbackFalseMap
-          )) {
-            prerenderFallbackFalseSets.set(routePage, new Set(paths));
+          // Build fallback-false Sets lazily per route page so cold starts on
+          // unrelated functions don't pay for the app-wide map.
+          const prerenderFallbackFalseSets = new Map<
+            string,
+            Set<string> | null
+          >();
+
+          function getPrerenderFallbackFalseSet(
+            routePage: string
+          ): Set<string> | null {
+            let fallbackFalseSet = prerenderFallbackFalseSets.get(routePage);
+            if (fallbackFalseSet === undefined) {
+              const paths =
+                prerenderFallbackFalseMap &&
+                Object.hasOwn(prerenderFallbackFalseMap, routePage)
+                  ? prerenderFallbackFalseMap[routePage]
+                  : undefined;
+              fallbackFalseSet = Array.isArray(paths) ? new Set(paths) : null;
+              prerenderFallbackFalseSets.set(routePage, fallbackFalseSet);
+            }
+            return fallbackFalseSet;
           }
 
-          const lowercasedLocales = i18n?.locales?.map((locale) =>
+          const i18nLocales = i18n?.locales ? [...i18n.locales] : undefined;
+          const lowercasedLocales = i18nLocales?.map((locale) =>
             locale.toLowerCase()
           );
 
-          function normalizeLocalePath(
-            pathname: string,
-            locales?: readonly string[]
-          ): {
+          function normalizeLocalePath(pathname: string): {
             pathname: string;
             locale?: string;
           } {
             // If locales is undefined, return the pathname as is.
-            if (!locales || !lowercasedLocales) return { pathname };
+            if (!i18nLocales || !lowercasedLocales) return { pathname };
 
             // The first segment will be empty, because it has a leading `/`. If
             // there is no further segment, there is no locale (or it's the default).
@@ -219,7 +253,7 @@ export const getHandlerSource = (ctx: {
             if (index < 0) return { pathname };
 
             // Return the case-sensitive locale.
-            const detectedLocale = locales[index];
+            const detectedLocale = i18nLocales[index];
             // Remove the `/${locale}` part of the pathname.
             pathname = pathname.slice(detectedLocale.length + 1) || '/';
 
@@ -253,6 +287,7 @@ export const getHandlerSource = (ctx: {
             locale?: string;
             matches?: RegExpMatchArray | null;
             matchedRoute?: MatchedRoute;
+            isMatched: boolean;
           } {
             // normalize first
             urlPathname = normalizeDataPath(urlPathname);
@@ -263,10 +298,7 @@ export const getHandlerSource = (ctx: {
                 .replace(rscSuffixRegex, '');
             }
             const urlPathnameWithLocale = urlPathname;
-            const normalizeResult = normalizeLocalePath(
-              urlPathname,
-              i18n?.locales
-            );
+            const normalizeResult = normalizeLocalePath(urlPathname);
             urlPathname = normalizeResult.pathname;
             if (
               urlPathname.length > 1 &&
@@ -283,17 +315,41 @@ export const getHandlerSource = (ctx: {
               return {
                 matchedPathname: exactMatch,
                 locale: normalizeResult.locale,
+                isMatched: true,
               };
             }
 
-            // check all routes considering fallback false entries
-            for (const route of combinedRoutes) {
+            // Static routes only match literally (already checked in
+            // exactRouteMap), except `/index` matching `/`.
+            if (urlPathname === '/index' && rootStaticRoute) {
+              const fallbackFalseSet = getPrerenderFallbackFalseSet(
+                rootStaticRoute.page
+              );
+              if (
+                !fallbackFalseSet ||
+                fallbackFalseSet.has(urlPathname) ||
+                fallbackFalseSet.has(urlPathnameWithLocale)
+              ) {
+                return {
+                  matchedPathname:
+                    inversedAppRoutesManifest[rootStaticRoute.page] ||
+                    rootStaticRoute.page,
+                  locale: normalizeResult.locale,
+                  matches: null,
+                  matchedRoute: rootStaticRoute,
+                  isMatched: true,
+                };
+              }
+            }
+
+            // check dynamic routes considering fallback false entries
+            for (const route of dynamicRoutes) {
               const matches = urlPathname.match(route.namedRegex);
               if (
                 matches ||
                 (urlPathname === '/index' && route.namedRegex.test('/'))
               ) {
-                const fallbackFalseSet = prerenderFallbackFalseSets.get(
+                const fallbackFalseSet = getPrerenderFallbackFalseSet(
                   route.page
                 );
 
@@ -316,6 +372,7 @@ export const getHandlerSource = (ctx: {
                   locale: normalizeResult.locale,
                   matches,
                   matchedRoute: route,
+                  isMatched: true,
                 };
               }
             }
@@ -325,6 +382,7 @@ export const getHandlerSource = (ctx: {
               matchedPathname:
                 inversedAppRoutesManifest[urlPathname] || urlPathname,
               locale: normalizeResult.locale,
+              isMatched: false,
             };
           }
 
@@ -521,6 +579,7 @@ export const getHandlerSource = (ctx: {
                 locale,
                 matches,
                 matchedRoute,
+                isMatched,
               } = matchUrlToPage(urlPathname);
               let addedMatchesToUrl = false;
 
@@ -547,7 +606,7 @@ export const getHandlerSource = (ctx: {
                 req.url = `${parsedUrl.pathname}${parsedUrl.searchParams.size > 0 ? '?' : ''}${parsedUrl.searchParams.toString()}`;
               }
 
-              let mod = loadedModules.get(page);
+              let mod = isMatched ? loadedModules.get(page) : undefined;
               if (!mod) {
                 const isAppDir =
                   page.endsWith('/page') || page.endsWith('/route');
@@ -560,9 +619,25 @@ export const getHandlerSource = (ctx: {
                       `${page === '/' ? 'index' : page}.js`
                     )
                 );
-                const resolved: LoadedRouteModule =
-                  typeof loaded?.then === 'function' ? await loaded : loaded;
-                loadedModules.set(page, resolved);
+                const then =
+                  loaded !== null &&
+                  (typeof loaded === 'object' || typeof loaded === 'function')
+                    ? loaded.then
+                    : undefined;
+                const resolved = (
+                  typeof then === 'function'
+                    ? await new Promise((resolve, reject) => {
+                        then.call(loaded, resolve, reject);
+                      })
+                    : loaded
+                ) as LoadedRouteModule;
+                if (
+                  isMatched &&
+                  resolved &&
+                  typeof resolved.handler === 'function'
+                ) {
+                  loadedModules.set(page, resolved);
+                }
                 mod = resolved;
               }
 
