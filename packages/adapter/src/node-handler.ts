@@ -132,6 +132,9 @@ export const getHandlerSource = (ctx: {
             };
           });
 
+          const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
+          const exactPages = new Set(combinedRoutes.map((route) => route.page));
+
           // maps un-normalized to normalized app path
           // e.g. /hello/(foo)/page -> /hello
           let appPathRoutesManifest = {} as Record<string, string>;
@@ -234,21 +237,17 @@ export const getHandlerSource = (ctx: {
             urlPathname = normalizeResult.pathname;
             urlPathname = urlPathname.replace(/\/$/, '') || '/';
 
-            const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
-
-            // attempt matching literal page first
-            for (const route of combinedRoutes) {
-              if (route.page === urlPathname) {
-                return {
-                  matchedPathname:
-                    inversedAppRoutesManifest[route.page] || route.page,
-                  locale: normalizeResult.locale,
-                };
-              }
+            // Match literal page names, including dynamic templates, before regexes.
+            if (exactPages.has(urlPathname)) {
+              return {
+                matchedPathname:
+                  inversedAppRoutesManifest[urlPathname] || urlPathname,
+                locale: normalizeResult.locale,
+              };
             }
 
             // check all routes considering fallback false entries
-            for (const route of [...staticRoutes, ...dynamicRoutes]) {
+            for (const route of combinedRoutes) {
               const matches = urlPathname.match(route.namedRegex);
               if (
                 matches ||
