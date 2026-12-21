@@ -2,4 +2,4 @@
 "@next-community/adapter-vercel": patch
 ---
 
-Speed up Node.js requests by indexing exact routes, skipping decoding for ASCII paths, and reusing loaded route and proxy modules.
+Avoid scanning the route manifest on every exact page match in the Node.js launcher.
