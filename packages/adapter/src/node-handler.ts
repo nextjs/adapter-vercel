@@ -60,18 +60,14 @@ export const getHandlerSource = (ctx: {
 
           type MiddlewareHandler = (
             request: Request,
-            ctx: {
-              waitUntil?: (promise: Promise<unknown>) => void;
-              requestMeta: { relativeProjectDir: string };
-            }
+            ctx: Context & { requestMeta: { relativeProjectDir: string } }
           ) => Promise<Response>;
 
-          type LoadedMiddlewareModule =
-            | MiddlewareHandler
-            | { handler?: MiddlewareHandler };
-
           const middlewareModulePath = `./${path.posix.join(relativeDistDir, 'server', 'middleware.js')}`;
-          let cachedMiddlewareModule: LoadedMiddlewareModule | undefined;
+          let cachedMiddlewareModule:
+            | MiddlewareHandler
+            | { handler: MiddlewareHandler }
+            | undefined;
 
           // Every request to this function runs the proxy, so load it while
           // the function initializes instead of during the first request.
@@ -82,32 +78,15 @@ export const getHandlerSource = (ctx: {
           } catch (_) {}
 
           return async function handler(request: Request): Promise<Response> {
-            let middlewareHandler: MiddlewareHandler;
-            if (cachedMiddlewareModule) {
-              middlewareHandler = ((
-                cachedMiddlewareModule as { handler?: MiddlewareHandler }
-              ).handler || cachedMiddlewareModule) as MiddlewareHandler;
-            } else {
-              const loaded = require(middlewareModulePath);
-              const then =
-                loaded !== null &&
-                (typeof loaded === 'object' || typeof loaded === 'function')
-                  ? loaded.then
-                  : undefined;
-              const resolved = (
-                typeof then === 'function'
-                  ? await new Promise((resolve, reject) => {
-                      then.call(loaded, resolve, reject);
-                    })
-                  : loaded
-              ) as LoadedMiddlewareModule;
-              const resolvedHandler = ((
-                resolved as { handler?: MiddlewareHandler }
-              ).handler || resolved) as MiddlewareHandler;
-              if (typeof resolvedHandler === 'function') {
-                cachedMiddlewareModule = resolved;
-              }
-              middlewareHandler = resolvedHandler;
+            const mod =
+              cachedMiddlewareModule ?? (await require(middlewareModulePath));
+            const middlewareHandler: MiddlewareHandler = mod.handler || mod;
+            // Cache the module, not the handler: its exports can change.
+            if (
+              !cachedMiddlewareModule &&
+              typeof middlewareHandler === 'function'
+            ) {
+              cachedMiddlewareModule = mod;
             }
 
             const context = getRequestContext();
@@ -145,18 +124,49 @@ export const getHandlerSource = (ctx: {
           // function after de-duping at infra level
           const {
             dynamicRoutes: dynamicRoutesRaw,
-            staticRoutes: staticRoutesRaw,
+            staticRoutes,
             i18n,
           } = require(
             `./${path.posix.join(relativeDistDir, 'routes-manifest.json')}`
           ) as RoutesManifest;
 
-          const dynamicRoutes = dynamicRoutesRaw.map((item) => {
-            return {
-              ...item,
-              namedRegex: new RegExp(item.namedRegex || item.regex),
-            };
-          });
+          type RouteModule = {
+            handler: (
+              req: IncomingMessage,
+              res: ServerResponse,
+              ctx: {
+                waitUntil?: (promise: Promise<unknown>) => void;
+                requestMeta?: Record<string, unknown>;
+              }
+            ) => Promise<void>;
+          };
+
+          type Route = {
+            page: string;
+            routeKeys?: Record<string, string>;
+            prerenderedPaths?: Set<string>;
+            module?: RouteModule;
+          };
+
+          // Literal paths (including dynamic templates) take precedence over
+          // regex matches. Only dynamic routes need a regex.
+          const exactRoutes = new Map<string, Route>();
+          for (const { page } of staticRoutes) {
+            exactRoutes.set(page, { page });
+          }
+          const staticRoot = exactRoutes.get('/');
+          const dynamicRoutes = dynamicRoutesRaw.map(
+            ({ page, routeKeys, namedRegex, regex }) => ({
+              page,
+              routeKeys,
+              namedRegex: new RegExp(namedRegex || regex),
+            })
+          );
+          for (const route of dynamicRoutes) {
+            if (!exactRoutes.has(route.page)) {
+              exactRoutes.set(route.page, route);
+            }
+          }
 
           // maps un-normalized to normalized app path
           // e.g. /hello/(foo)/page -> /hello
@@ -182,82 +192,29 @@ export const getHandlerSource = (ctx: {
             {} as Record<string, string>
           );
 
-          const exactRouteMap = new Map<string, string>();
-          let rootStaticRoute: (typeof staticRoutesRaw)[number] | undefined;
-          for (const route of staticRoutesRaw) {
-            if (!rootStaticRoute && route.page === '/') {
-              rootStaticRoute = route;
+          const locales =
+            i18n?.locales &&
+            new Map(
+              i18n.locales.map((locale) => [locale.toLowerCase(), locale])
+            );
+
+          function isAllowedPath(
+            route: Route,
+            pathname: string,
+            withLocale: string
+          ) {
+            if (!Object.hasOwn(prerenderFallbackFalseMap, route.page)) {
+              return true;
             }
-            if (!exactRouteMap.has(route.page)) {
-              exactRouteMap.set(
-                route.page,
-                inversedAppRoutesManifest[route.page] || route.page
-              );
-            }
-          }
-          for (const route of dynamicRoutes) {
-            if (!exactRouteMap.has(route.page)) {
-              exactRouteMap.set(
-                route.page,
-                inversedAppRoutesManifest[route.page] || route.page
-              );
-            }
-          }
+            const paths = prerenderFallbackFalseMap[route.page];
+            if (!Array.isArray(paths)) return true;
 
-          // Build fallback-false Sets lazily per route page so cold starts on
-          // unrelated functions don't pay for the app-wide map.
-          const prerenderFallbackFalseSets = new Map<
-            string,
-            Set<string> | null
-          >();
-
-          function getPrerenderFallbackFalseSet(
-            routePage: string
-          ): Set<string> | null {
-            let fallbackFalseSet = prerenderFallbackFalseSets.get(routePage);
-            if (fallbackFalseSet === undefined) {
-              const paths =
-                prerenderFallbackFalseMap &&
-                Object.hasOwn(prerenderFallbackFalseMap, routePage)
-                  ? prerenderFallbackFalseMap[routePage]
-                  : undefined;
-              fallbackFalseSet = Array.isArray(paths) ? new Set(paths) : null;
-              prerenderFallbackFalseSets.set(routePage, fallbackFalseSet);
-            }
-            return fallbackFalseSet;
-          }
-
-          const i18nLocales = i18n?.locales ? [...i18n.locales] : undefined;
-          const lowercasedLocales = i18nLocales?.map((locale) =>
-            locale.toLowerCase()
-          );
-
-          function normalizeLocalePath(pathname: string): {
-            pathname: string;
-            locale?: string;
-          } {
-            // If locales is undefined, return the pathname as is.
-            if (!i18nLocales || !lowercasedLocales) return { pathname };
-
-            // The first segment will be empty, because it has a leading `/`. If
-            // there is no further segment, there is no locale (or it's the default).
-            const segments = pathname.split('/', 2);
-            if (!segments[1]) return { pathname };
-
-            // The second segment will contain the locale part if any.
-            const segment = segments[1].toLowerCase();
-
-            // See if the segment matches one of the locales. If it doesn't,
-            // there is no locale (or it's the default).
-            const index = lowercasedLocales.indexOf(segment);
-            if (index < 0) return { pathname };
-
-            // Return the case-sensitive locale.
-            const detectedLocale = i18nLocales[index];
-            // Remove the `/${locale}` part of the pathname.
-            pathname = pathname.slice(detectedLocale.length + 1) || '/';
-
-            return { pathname, locale: detectedLocale };
+            // Only index fallback: false paths for routes this function serves.
+            route.prerenderedPaths ??= new Set(paths);
+            return (
+              route.prerenderedPaths.has(pathname) ||
+              route.prerenderedPaths.has(withLocale)
+            );
           }
 
           function normalizeDataPath(pathname: string) {
@@ -274,116 +231,52 @@ export const getHandlerSource = (ctx: {
             return pathname;
           }
 
-          const segmentRscSuffixRegex = /\.segments(\/.*)\.segment\.rsc$/;
-          const rscSuffixRegex = /\.rsc$/;
-
-          type MatchedRoute = {
-            page: string;
-            routeKeys?: Record<string, string>;
-          };
-
-          function matchUrlToPage(urlPathname: string): {
-            matchedPathname: string;
+          function matchUrlToPage(pathname: string): {
+            route: Route;
             locale?: string;
             matches?: RegExpMatchArray | null;
-            matchedRoute?: MatchedRoute;
-            isMatched: boolean;
           } {
-            // normalize first
-            urlPathname = normalizeDataPath(urlPathname);
-
-            if (urlPathname.endsWith('.rsc')) {
-              urlPathname = urlPathname
-                .replace(segmentRscSuffixRegex, '')
-                .replace(rscSuffixRegex, '');
+            pathname = normalizeDataPath(pathname);
+            if (pathname.endsWith('.rsc')) {
+              pathname = pathname
+                .replace(/\.segments\/.*\.segment\.rsc$/, '')
+                .replace(/\.rsc$/, '');
             }
-            const urlPathnameWithLocale = urlPathname;
-            const normalizeResult = normalizeLocalePath(urlPathname);
-            urlPathname = normalizeResult.pathname;
+
+            const withLocale = pathname;
+            const locale = locales?.get(
+              pathname.split('/', 2)[1]?.toLowerCase()
+            );
+            if (locale) pathname = pathname.slice(locale.length + 1);
+            pathname = pathname.replace(/\/$/, '') || '/';
+
+            const exact = exactRoutes.get(pathname);
+            if (exact) return { route: exact, locale };
+
+            // A literal /index wins over the root alias, which in turn wins
+            // over dynamic routes.
             if (
-              urlPathname.length > 1 &&
-              urlPathname.charCodeAt(urlPathname.length - 1) === 47
+              pathname === '/index' &&
+              staticRoot &&
+              isAllowedPath(staticRoot, pathname, withLocale)
             ) {
-              urlPathname = urlPathname.slice(0, -1);
-            } else if (!urlPathname) {
-              urlPathname = '/';
+              return { route: staticRoot, locale };
             }
 
-            // attempt matching literal page first in O(1)
-            const exactMatch = exactRouteMap.get(urlPathname);
-            if (exactMatch !== undefined) {
-              return {
-                matchedPathname: exactMatch,
-                locale: normalizeResult.locale,
-                isMatched: true,
-              };
-            }
-
-            // Static routes only match literally (already checked in
-            // exactRouteMap), except `/index` matching `/`.
-            if (urlPathname === '/index' && rootStaticRoute) {
-              const fallbackFalseSet = getPrerenderFallbackFalseSet(
-                rootStaticRoute.page
-              );
-              if (
-                !fallbackFalseSet ||
-                fallbackFalseSet.has(urlPathname) ||
-                fallbackFalseSet.has(urlPathnameWithLocale)
-              ) {
-                return {
-                  matchedPathname:
-                    inversedAppRoutesManifest[rootStaticRoute.page] ||
-                    rootStaticRoute.page,
-                  locale: normalizeResult.locale,
-                  matches: null,
-                  matchedRoute: rootStaticRoute,
-                  isMatched: true,
-                };
-              }
-            }
-
-            // check dynamic routes considering fallback false entries
             for (const route of dynamicRoutes) {
-              const matches = urlPathname.match(route.namedRegex);
+              const matches = pathname.match(route.namedRegex);
+              const matchesRoot =
+                pathname === '/index' && route.namedRegex.test('/');
               if (
-                matches ||
-                (urlPathname === '/index' && route.namedRegex.test('/'))
+                (matches || matchesRoot) &&
+                isAllowedPath(route, pathname, withLocale)
               ) {
-                const fallbackFalseSet = getPrerenderFallbackFalseSet(
-                  route.page
-                );
-
-                // if this matches a dynamic route that uses fallback: false
-                // but the route isn't included we don't consider it match
-                // and continue matching
-                if (
-                  fallbackFalseSet &&
-                  !(
-                    fallbackFalseSet.has(urlPathname) ||
-                    fallbackFalseSet.has(urlPathnameWithLocale)
-                  )
-                ) {
-                  continue;
-                }
-
-                return {
-                  matchedPathname:
-                    inversedAppRoutesManifest[route.page] || route.page,
-                  locale: normalizeResult.locale,
-                  matches,
-                  matchedRoute: route,
-                  isMatched: true,
-                };
+                return { route, matches, locale };
               }
             }
 
-            // we should have matched above but if not return back
-            return {
-              matchedPathname:
-                inversedAppRoutesManifest[urlPathname] || urlPathname,
-              locale: normalizeResult.locale,
-              isMatched: false,
-            };
+            // Never retain a cache entry for a request-supplied fallback path.
+            return { route: { page: pathname }, locale };
           }
 
           type Context = {
@@ -426,18 +319,7 @@ export const getHandlerSource = (ctx: {
 
           routerServerGlobal[RouterServerContextSymbol]['.'] = {
             async render404(req, res) {
-              let mod:
-                | undefined
-                | {
-                    handler: (
-                      req: IncomingMessage,
-                      res: ServerResponse,
-                      ctx: {
-                        // oxlint-disable-next-line typescript/no-explicit-any -- The runtime accepts any promise value.
-                        waitUntil?: (prom: Promise<any>) => void;
-                      }
-                    ) => Promise<void>;
-                  };
+              let mod: RouteModule | undefined;
 
               try {
                 try {
@@ -487,50 +369,21 @@ export const getHandlerSource = (ctx: {
             },
           };
 
-          const utf8Decoder = new TextDecoder('utf-8');
+          const utf8Decoder = new TextDecoder();
+          const nonAscii = /\P{ASCII}/u;
 
           function fixMojibake(input: string): string {
-            let hasNonAscii = false;
-            for (let i = 0; i < input.length; i++) {
-              if (input.charCodeAt(i) >= 0x80) {
-                hasNonAscii = true;
-                break;
-              }
-            }
-            if (!hasNonAscii) return input;
-
-            // Convert each character's char code to a byte
-            const bytes = new Uint8Array(input.length);
-            for (let i = 0; i < input.length; i++) {
-              bytes[i] = input.charCodeAt(i);
-            }
-
-            // Decode the bytes as proper UTF-8
-            return utf8Decoder.decode(bytes);
+            // Node reads header bytes as Latin-1, but matched paths are UTF-8.
+            return nonAscii.test(input)
+              ? utf8Decoder.decode(Buffer.from(input, 'latin1'))
+              : input;
           }
 
-          type LoadedRouteModule = {
-            handler: (
-              req: import('http').IncomingMessage,
-              res: import('http').ServerResponse,
-              ctx: {
-                waitUntil?: (promise: Promise<unknown>) => void;
-                requestMeta: Record<string, unknown>;
-              }
-            ) => Promise<void>;
-          };
-
-          const loadedModules = new Map<string, LoadedRouteModule>();
-
           function isOptionalCatchallTemplateCapture(
-            matchedRoute: MatchedRoute | undefined,
+            matchedRoute: Route,
             matchKey: string,
             matchValue: string
           ): boolean {
-            if (!matchedRoute) {
-              return false;
-            }
-
             const prefixedParamName =
               matchedRoute.routeKeys?.[matchKey] ?? matchKey;
             const paramName = prefixedParamName.startsWith('nxtP')
@@ -574,13 +427,7 @@ export const getHandlerSource = (ctx: {
                   urlPathname = urlPathname.slice(basePath.length) || '/';
                 }
               }
-              const {
-                matchedPathname: page,
-                locale,
-                matches,
-                matchedRoute,
-                isMatched,
-              } = matchUrlToPage(urlPathname);
+              const { route, locale, matches } = matchUrlToPage(urlPathname);
               let addedMatchesToUrl = false;
 
               // Apply matches recovered from a rewritten pathname to the query.
@@ -591,7 +438,7 @@ export const getHandlerSource = (ctx: {
                 if (!parsedUrl.searchParams.has(matchKey) && matchValue) {
                   if (
                     isOptionalCatchallTemplateCapture(
-                      matchedRoute,
+                      route,
                       matchKey,
                       matchValue
                     )
@@ -606,39 +453,20 @@ export const getHandlerSource = (ctx: {
                 req.url = `${parsedUrl.pathname}${parsedUrl.searchParams.size > 0 ? '?' : ''}${parsedUrl.searchParams.toString()}`;
               }
 
-              let mod = isMatched ? loadedModules.get(page) : undefined;
+              let mod = route.module;
               if (!mod) {
+                const page =
+                  inversedAppRoutesManifest[route.page] || route.page;
                 const isAppDir =
                   page.endsWith('/page') || page.endsWith('/route');
-                const loaded = require(
-                  './' +
-                    path.posix.join(
-                      relativeDistDir,
-                      'server',
-                      isAppDir ? 'app' : 'pages',
-                      `${page === '/' ? 'index' : page}.js`
-                    )
+                const modulePath = path.posix.join(
+                  relativeDistDir,
+                  'server',
+                  isAppDir ? 'app' : 'pages',
+                  `${page === '/' ? 'index' : page}.js`
                 );
-                const then =
-                  loaded !== null &&
-                  (typeof loaded === 'object' || typeof loaded === 'function')
-                    ? loaded.then
-                    : undefined;
-                const resolved = (
-                  typeof then === 'function'
-                    ? await new Promise((resolve, reject) => {
-                        then.call(loaded, resolve, reject);
-                      })
-                    : loaded
-                ) as LoadedRouteModule;
-                if (
-                  isMatched &&
-                  resolved &&
-                  typeof resolved.handler === 'function'
-                ) {
-                  loadedModules.set(page, resolved);
-                }
-                mod = resolved;
+                mod = (await require(`./${modulePath}`)) as RouteModule;
+                if (typeof mod?.handler === 'function') route.module = mod;
               }
 
               await mod.handler(req, res, {

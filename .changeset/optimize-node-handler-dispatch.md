@@ -2,4 +2,4 @@
 "@next-community/adapter-vercel": patch
 ---
 
-Optimize Node handler request hot path with O(1) exact route lookup, ASCII mojibake fast path, precomputed route tables, and cached route module dispatch.
+Speed up Node.js requests by indexing exact routes, skipping decoding for ASCII paths, and reusing loaded route and proxy modules.
