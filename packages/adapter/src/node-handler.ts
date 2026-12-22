@@ -113,25 +113,6 @@ export const getHandlerSource = (ctx: {
             `./${path.posix.join(relativeDistDir, 'routes-manifest.json')}`
           ) as RoutesManifest;
 
-          const matchOperatorsRegex = /[|\\{}()[\]^$+*?.-]/g;
-
-          function escapeStringRegexp(str: string): string {
-            return str.replace(matchOperatorsRegex, '\\$&');
-          }
-
-          const dynamicRoutes = dynamicRoutesRaw.map((item) => {
-            return {
-              ...item,
-              namedRegex: new RegExp(item.namedRegex || item.regex),
-            };
-          });
-          const staticRoutes = staticRoutesRaw.map((route) => {
-            return {
-              ...route,
-              namedRegex: new RegExp(`^${escapeStringRegexp(route.page)}$`),
-            };
-          });
-
           // maps un-normalized to normalized app path
           // e.g. /hello/(foo)/page -> /hello
           let appPathRoutesManifest = {} as Record<string, string>;
@@ -156,44 +137,193 @@ export const getHandlerSource = (ctx: {
             {} as Record<string, string>
           );
 
-          function normalizeLocalePath(
-            pathname: string,
-            locales?: readonly string[]
-          ): {
+          const dynamicRoutes = dynamicRoutesRaw.map((item) => {
+            const resolvedPage =
+              inversedAppRoutesManifest[item.page] || item.page;
+            const isAppDir =
+              resolvedPage.endsWith('/page') || resolvedPage.endsWith('/route');
+            const modulePath =
+              './' +
+              path.posix.join(
+                relativeDistDir,
+                'server',
+                isAppDir ? 'app' : 'pages',
+                `${resolvedPage === '/' ? 'index' : resolvedPage}.js`
+              );
+            const fallbackEntries = prerenderFallbackFalseMap[item.page];
+            return {
+              ...item,
+              namedRegex: new RegExp(item.namedRegex || item.regex),
+              resolvedPage,
+              modulePath,
+              fallbackFalseSet: fallbackEntries
+                ? new Set(fallbackEntries)
+                : undefined,
+            };
+          });
+
+          // Bucket dynamic routes by static two-segment prefix (e.g. "api/items")
+          // and one-segment prefix (e.g. "api") so dynamic lookups avoid scanning
+          // unrelated routes.
+          const dynamicRoutesByTwoSegments = new Map<
+            string,
+            typeof dynamicRoutes
+          >();
+          const dynamicRoutesByFirstSegment = new Map<
+            string,
+            typeof dynamicRoutes
+          >();
+          const wildcardDynamicRoutes: typeof dynamicRoutes = [];
+          const isStaticSeg = (seg: string | undefined): seg is string =>
+            Boolean(
+              seg &&
+              !seg.includes('[') &&
+              !seg.includes('(') &&
+              !seg.includes('*')
+            );
+          for (const route of dynamicRoutes) {
+            const secondSlash = route.page.indexOf('/', 1);
+            const firstSeg =
+              secondSlash === -1
+                ? route.page.slice(1)
+                : route.page.slice(1, secondSlash);
+            if (isStaticSeg(firstSeg)) {
+              const thirdSlash =
+                secondSlash === -1
+                  ? -1
+                  : route.page.indexOf('/', secondSlash + 1);
+              const secondSeg =
+                secondSlash === -1
+                  ? undefined
+                  : thirdSlash === -1
+                    ? route.page.slice(secondSlash + 1)
+                    : route.page.slice(secondSlash + 1, thirdSlash);
+              if (isStaticSeg(secondSeg)) {
+                const key = `${firstSeg}/${secondSeg}`;
+                let bucket = dynamicRoutesByTwoSegments.get(key);
+                if (!bucket) {
+                  bucket = [];
+                  dynamicRoutesByTwoSegments.set(key, bucket);
+                }
+                bucket.push(route);
+              } else {
+                let bucket = dynamicRoutesByFirstSegment.get(firstSeg);
+                if (!bucket) {
+                  bucket = [];
+                  dynamicRoutesByFirstSegment.set(firstSeg, bucket);
+                }
+                bucket.push(route);
+              }
+            } else {
+              wildcardDynamicRoutes.push(route);
+            }
+          }
+
+          type ExactRouteEntry = {
+            resolvedPage: string;
+            modulePath: string;
+          };
+          const exactRouteMap = new Map<string, ExactRouteEntry>();
+          for (const route of [...staticRoutesRaw, ...dynamicRoutesRaw]) {
+            const resolvedPage =
+              inversedAppRoutesManifest[route.page] || route.page;
+            const isAppDir =
+              resolvedPage.endsWith('/page') || resolvedPage.endsWith('/route');
+            exactRouteMap.set(route.page, {
+              resolvedPage,
+              modulePath:
+                './' +
+                path.posix.join(
+                  relativeDistDir,
+                  'server',
+                  isAppDir ? 'app' : 'pages',
+                  `${resolvedPage === '/' ? 'index' : resolvedPage}.js`
+                ),
+            });
+          }
+
+          type LoadedRouteModule = {
+            handler: (
+              req: IncomingMessage,
+              res: ServerResponse,
+              ctx: Record<string, unknown>
+            ) => Promise<unknown> | unknown;
+          };
+
+          const loadedModules = new Map<string, LoadedRouteModule>();
+          const i18nLocales = i18n?.locales;
+          const lowercasedLocales = i18nLocales
+            ? i18nLocales.map((locale) => locale.toLowerCase())
+            : undefined;
+          const utf8Decoder = new TextDecoder('utf-8');
+          const rscSegmentSuffixRegex = /\.segments(\/.*)\.segment\.rsc$/;
+
+          function loadRouteModule(
+            modulePath: string
+          ): LoadedRouteModule | Promise<LoadedRouteModule> {
+            const cached = loadedModules.get(modulePath);
+            if (cached !== undefined) {
+              return cached;
+            }
+            const mod = require(modulePath) as
+              | LoadedRouteModule
+              | Promise<LoadedRouteModule>;
+            if (
+              mod &&
+              typeof (mod as Promise<LoadedRouteModule>).then === 'function'
+            ) {
+              return (mod as Promise<LoadedRouteModule>).then(
+                (resolved: LoadedRouteModule) => {
+                  loadedModules.set(modulePath, resolved);
+                  return resolved;
+                }
+              );
+            }
+            const syncMod = mod as LoadedRouteModule;
+            loadedModules.set(modulePath, syncMod);
+            return syncMod;
+          }
+
+          function resolveModulePathForPage(page: string): string {
+            const isAppDir = page.endsWith('/page') || page.endsWith('/route');
+            return (
+              './' +
+              path.posix.join(
+                relativeDistDir,
+                'server',
+                isAppDir ? 'app' : 'pages',
+                `${page === '/' ? 'index' : page}.js`
+              )
+            );
+          }
+
+          function normalizeLocalePath(pathname: string): {
             pathname: string;
             locale?: string;
           } {
-            // If locales is undefined, return the pathname as is.
-            if (!locales) return { pathname };
+            if (!i18nLocales || !lowercasedLocales) return { pathname };
 
-            // Get the cached lowercased locales or create a new cache entry.
-            const lowercasedLocales = locales.map((locale) =>
-              locale.toLowerCase()
-            );
+            const secondSlash = pathname.indexOf('/', 1);
+            const rawSegment =
+              secondSlash === -1
+                ? pathname.slice(1)
+                : pathname.slice(1, secondSlash);
+            if (!rawSegment) return { pathname };
 
-            // The first segment will be empty, because it has a leading `/`. If
-            // there is no further segment, there is no locale (or it's the default).
-            const segments = pathname.split('/', 2);
-            if (!segments[1]) return { pathname };
-
-            // The second segment will contain the locale part if any.
-            const segment = segments[1].toLowerCase();
-
-            // See if the segment matches one of the locales. If it doesn't,
-            // there is no locale (or it's the default).
-            const index = lowercasedLocales.indexOf(segment);
+            const index = lowercasedLocales.indexOf(rawSegment.toLowerCase());
             if (index < 0) return { pathname };
 
-            // Return the case-sensitive locale.
-            const detectedLocale = locales[index];
-            // Remove the `/${locale}` part of the pathname.
+            const detectedLocale = i18nLocales[index];
             pathname = pathname.slice(detectedLocale.length + 1) || '/';
 
             return { pathname, locale: detectedLocale };
           }
 
           function normalizeDataPath(pathname: string) {
-            if (!(pathname || '/').startsWith('/_next/data')) {
+            if (
+              pathname.charCodeAt(1) !== 95 /* '_' */ ||
+              !pathname.startsWith('/_next/data')
+            ) {
               return pathname;
             }
             pathname = pathname
@@ -213,77 +343,117 @@ export const getHandlerSource = (ctx: {
 
           function matchUrlToPage(urlPathname: string): {
             matchedPathname: string;
+            modulePath?: string;
             locale?: string;
             matches?: RegExpMatchArray | null;
             matchedRoute?: MatchedRoute;
           } {
-            // normalize first
             urlPathname = normalizeDataPath(urlPathname);
 
-            for (const suffixRegex of [
-              /\.segments(\/.*)\.segment\.rsc$/,
-              /\.rsc$/,
-            ]) {
-              urlPathname = urlPathname.replace(suffixRegex, '');
+            if (urlPathname.endsWith('.rsc')) {
+              if (urlPathname.endsWith('.segment.rsc')) {
+                urlPathname = urlPathname.replace(rscSegmentSuffixRegex, '');
+              } else {
+                urlPathname = urlPathname.slice(0, -4);
+              }
             }
+
+            let locale: string | undefined;
             const urlPathnameWithLocale = urlPathname;
-            const normalizeResult = normalizeLocalePath(
-              urlPathname,
-              i18n?.locales
-            );
-            urlPathname = normalizeResult.pathname;
-            urlPathname = urlPathname.replace(/\/$/, '') || '/';
+            if (i18nLocales) {
+              const normalizeResult = normalizeLocalePath(urlPathname);
+              urlPathname = normalizeResult.pathname;
+              locale = normalizeResult.locale;
+            }
 
-            const combinedRoutes = [...staticRoutes, ...dynamicRoutes];
+            if (
+              urlPathname.length > 1 &&
+              urlPathname.charCodeAt(urlPathname.length - 1) === 47 /* '/' */
+            ) {
+              urlPathname = urlPathname.slice(0, -1) || '/';
+            }
 
-            // attempt matching literal page first
-            for (const route of combinedRoutes) {
-              if (route.page === urlPathname) {
+            const exact = exactRouteMap.get(urlPathname);
+            if (exact !== undefined) {
+              return {
+                matchedPathname: exact.resolvedPage,
+                modulePath: exact.modulePath,
+                locale,
+              };
+            }
+
+            if (urlPathname === '/index') {
+              const rootExact = exactRouteMap.get('/');
+              if (rootExact !== undefined) {
                 return {
-                  matchedPathname:
-                    inversedAppRoutesManifest[route.page] || route.page,
-                  locale: normalizeResult.locale,
+                  matchedPathname: rootExact.resolvedPage,
+                  modulePath: rootExact.modulePath,
+                  locale,
                 };
               }
             }
 
-            // check all routes considering fallback false entries
-            for (const route of [...staticRoutes, ...dynamicRoutes]) {
-              const matches = urlPathname.match(route.namedRegex);
-              if (
-                matches ||
-                (urlPathname === '/index' && route.namedRegex.test('/'))
-              ) {
-                const fallbackFalseMap = prerenderFallbackFalseMap[route.page];
+            const secondSlash = urlPathname.indexOf('/', 1);
+            const firstSeg =
+              secondSlash === -1
+                ? urlPathname.slice(1)
+                : urlPathname.slice(1, secondSlash);
+            const thirdSlash =
+              secondSlash === -1
+                ? -1
+                : urlPathname.indexOf('/', secondSlash + 1);
+            const twoSegCandidates =
+              secondSlash === -1
+                ? undefined
+                : dynamicRoutesByTwoSegments.get(
+                    thirdSlash === -1
+                      ? urlPathname.slice(1)
+                      : urlPathname.slice(1, thirdSlash)
+                  );
+            const candidates = dynamicRoutesByFirstSegment.get(firstSeg);
 
-                // if this matches a dynamic route that uses fallback: false
-                // but the route isn't included we don't consider it match
-                // and continue matching
+            const matchInList = (list: typeof dynamicRoutes | undefined) => {
+              if (!list) return undefined;
+              for (let i = 0; i < list.length; i++) {
+                const route = list[i];
+                const matches = urlPathname.match(route.namedRegex);
                 if (
-                  fallbackFalseMap &&
-                  !(
-                    fallbackFalseMap.includes(urlPathname) ||
-                    fallbackFalseMap.includes(urlPathnameWithLocale)
-                  )
+                  matches ||
+                  (urlPathname === '/index' && route.namedRegex.test('/'))
                 ) {
-                  continue;
+                  if (
+                    route.fallbackFalseSet &&
+                    !(
+                      route.fallbackFalseSet.has(urlPathname) ||
+                      route.fallbackFalseSet.has(urlPathnameWithLocale)
+                    )
+                  ) {
+                    continue;
+                  }
+                  return {
+                    matchedPathname: route.resolvedPage,
+                    modulePath: route.modulePath,
+                    locale,
+                    matches,
+                    matchedRoute: route,
+                  };
                 }
-
-                return {
-                  matchedPathname:
-                    inversedAppRoutesManifest[route.page] || route.page,
-                  locale: normalizeResult.locale,
-                  matches,
-                  matchedRoute: route,
-                };
               }
-            }
+              return undefined;
+            };
 
-            // we should have matched above but if not return back
+            const matched =
+              matchInList(twoSegCandidates) ??
+              matchInList(candidates) ??
+              matchInList(wildcardDynamicRoutes);
+            if (matched) return matched;
+
+            const fallbackPage =
+              inversedAppRoutesManifest[urlPathname] || urlPathname;
             return {
-              matchedPathname:
-                inversedAppRoutesManifest[urlPathname] || urlPathname,
-              locale: normalizeResult.locale,
+              matchedPathname: fallbackPage,
+              modulePath: resolveModulePathForPage(fallbackPage),
+              locale,
             };
           }
 
@@ -389,15 +559,21 @@ export const getHandlerSource = (ctx: {
           };
 
           function fixMojibake(input: string): string {
-            // Convert each character's char code to a byte
+            // Fast path: pure ASCII strings need no UTF-8 byte re-decoding.
+            let isAscii = true;
+            for (let i = 0; i < input.length; i++) {
+              if (input.charCodeAt(i) > 127) {
+                isAscii = false;
+                break;
+              }
+            }
+            if (isAscii) return input;
+
             const bytes = new Uint8Array(input.length);
             for (let i = 0; i < input.length; i++) {
               bytes[i] = input.charCodeAt(i);
             }
-
-            // Decode the bytes as proper UTF-8
-            const decoder = new TextDecoder('utf-8');
-            return decoder.decode(bytes);
+            return utf8Decoder.decode(bytes);
           }
 
           function isOptionalCatchallTemplateCapture(
@@ -422,28 +598,53 @@ export const getHandlerSource = (ctx: {
             );
           }
 
-          return async function handler(
+          const SAFE_QUERY_VALUE_RE = /^[A-Za-z0-9._~-]+$/;
+
+          return function handler(
             req: import('http').IncomingMessage,
             res: import('http').ServerResponse,
             internalMetadata: Record<string, unknown>
           ) {
+            const onError = (error: unknown) => {
+              console.error(`Failed to handle ${req.url}`, error);
+              throw error;
+            };
             try {
-              const parsedUrl = new URL(req.url || '/', 'http://n');
-              const initURL = `https://${req.headers.host || 'localhost'}${parsedUrl.pathname}${parsedUrl.search}`;
+              const rawUrl = req.url || '/';
+              let pathname: string;
+              let search: string;
+              let parsedUrl: URL | undefined;
+              if (
+                rawUrl.charCodeAt(0) === 47 /* '/' */ &&
+                rawUrl.charCodeAt(1) !== 47 &&
+                !rawUrl.includes('#') &&
+                !rawUrl.includes('\\')
+              ) {
+                const qIdx = rawUrl.indexOf('?');
+                if (qIdx === -1) {
+                  pathname = rawUrl;
+                  search = '';
+                } else {
+                  pathname = rawUrl.slice(0, qIdx);
+                  search = rawUrl.slice(qIdx);
+                }
+              } else {
+                parsedUrl = new URL(rawUrl, 'http://n');
+                pathname = parsedUrl.pathname;
+                search = parsedUrl.search;
+              }
 
+              const initURL = `https://${req.headers.host || 'localhost'}${pathname}${search}`;
+
+              const matchedPathHeader = req.headers['x-matched-path'];
               let urlPathname =
-                typeof req.headers['x-matched-path'] === 'string'
-                  ? fixMojibake(req.headers['x-matched-path'])
+                typeof matchedPathHeader === 'string'
+                  ? fixMojibake(matchedPathHeader)
                   : undefined;
 
               if (typeof urlPathname !== 'string') {
-                urlPathname = parsedUrl.pathname || '/';
+                urlPathname = pathname || '/';
 
-                // Routing sets x-matched-path without the basePath. Requests
-                // that skip routing and target the function directly (such as
-                // queue trigger callbacks) arrive without the header, and
-                // their URL still carries the basePath, which the page lookup
-                // below must not see.
                 if (
                   basePath &&
                   (urlPathname === basePath ||
@@ -454,65 +655,165 @@ export const getHandlerSource = (ctx: {
               }
               const {
                 matchedPathname: page,
+                modulePath,
                 locale,
                 matches,
                 matchedRoute,
               } = matchUrlToPage(urlPathname);
-              const isAppDir = page.match(/\/(page|route)$/);
-              let addedMatchesToUrl = false;
 
-              // Apply matches recovered from a rewritten pathname to the query.
-              // An unresolved optional catch-all in a partial fallback pathname
-              // is the route template, not request data.
-              for (const matchKey in matches?.groups || {}) {
-                const matchValue = matches?.groups?.[matchKey];
-                if (!parsedUrl.searchParams.has(matchKey) && matchValue) {
-                  if (
-                    isOptionalCatchallTemplateCapture(
-                      matchedRoute,
-                      matchKey,
-                      matchValue
-                    )
-                  ) {
-                    continue;
+              const groups = matches?.groups;
+              let extractedParams: Record<string, string> | undefined;
+              if (groups) {
+                if (!search && !parsedUrl) {
+                  let qs = '';
+                  let fallback = false;
+                  const canPreExtract =
+                    !matchedPathHeader &&
+                    !internalMetadata?.params &&
+                    !pathname.includes('[') &&
+                    matchedRoute !== undefined &&
+                    !matchedRoute.page.includes('[...');
+                  const preExtracted: Record<string, string> | undefined =
+                    canPreExtract ? {} : undefined;
+                  let allPreExtracted = canPreExtract;
+                  for (const matchKey in groups) {
+                    const matchValue = groups[matchKey];
+                    if (!matchValue) continue;
+                    if (
+                      isOptionalCatchallTemplateCapture(
+                        matchedRoute,
+                        matchKey,
+                        matchValue
+                      )
+                    ) {
+                      allPreExtracted = false;
+                      continue;
+                    }
+                    if (!SAFE_QUERY_VALUE_RE.test(matchValue)) {
+                      fallback = true;
+                      allPreExtracted = false;
+                      break;
+                    }
+                    qs += (qs ? '&' : '?') + matchKey + '=' + matchValue;
+                    if (allPreExtracted && preExtracted) {
+                      const rawName =
+                        matchedRoute?.routeKeys?.[matchKey] ?? matchKey;
+                      const paramName = rawName.startsWith('nxtP')
+                        ? rawName.slice(4)
+                        : rawName;
+                      if (
+                        matchValue.includes('/') ||
+                        matchValue.includes('.rsc') ||
+                        matchValue === `[${paramName}]`
+                      ) {
+                        allPreExtracted = false;
+                      } else {
+                        preExtracted[paramName] = matchValue;
+                      }
+                    }
                   }
-                  parsedUrl.searchParams.set(matchKey, matchValue);
-                  addedMatchesToUrl = true;
+                  if (!fallback) {
+                    if (qs) {
+                      req.url = pathname + qs;
+                    }
+                    if (allPreExtracted && preExtracted && qs) {
+                      extractedParams = preExtracted;
+                    }
+                  } else {
+                    const sp = new URLSearchParams();
+                    let addedMatchesToUrl = false;
+                    for (const matchKey in groups) {
+                      const matchValue = groups[matchKey];
+                      if (!sp.has(matchKey) && matchValue) {
+                        if (
+                          isOptionalCatchallTemplateCapture(
+                            matchedRoute,
+                            matchKey,
+                            matchValue
+                          )
+                        ) {
+                          continue;
+                        }
+                        sp.set(matchKey, matchValue);
+                        addedMatchesToUrl = true;
+                      }
+                    }
+                    if (addedMatchesToUrl) {
+                      req.url = `${pathname}${sp.size > 0 ? '?' : ''}${sp.toString()}`;
+                    }
+                  }
+                } else {
+                  const sp =
+                    parsedUrl?.searchParams ??
+                    new URLSearchParams(search ? search.slice(1) : '');
+                  let addedMatchesToUrl = false;
+                  for (const matchKey in groups) {
+                    const matchValue = groups[matchKey];
+                    if (!sp.has(matchKey) && matchValue) {
+                      if (
+                        isOptionalCatchallTemplateCapture(
+                          matchedRoute,
+                          matchKey,
+                          matchValue
+                        )
+                      ) {
+                        continue;
+                      }
+                      sp.set(matchKey, matchValue);
+                      addedMatchesToUrl = true;
+                    }
+                  }
+                  if (addedMatchesToUrl) {
+                    req.url = `${pathname}${sp.size > 0 ? '?' : ''}${sp.toString()}`;
+                  }
                 }
               }
-              if (addedMatchesToUrl) {
-                req.url = `${parsedUrl.pathname}${parsedUrl.searchParams.size > 0 ? '?' : ''}${parsedUrl.searchParams.toString()}`;
+
+              const resolvedModPath =
+                modulePath ?? resolveModulePathForPage(page);
+              const invoke = (mod: LoadedRouteModule) =>
+                mod.handler(req, res, {
+                  waitUntil: getRequestContext().waitUntil,
+                  requestMeta: internalMetadata
+                    ? {
+                        ...internalMetadata,
+                        minimalMode: true,
+                        relativeProjectDir: '.',
+                        locale,
+                        initURL,
+                        ...(extractedParams ? { params: extractedParams } : {}),
+                      }
+                    : extractedParams
+                      ? {
+                          minimalMode: true,
+                          relativeProjectDir: '.',
+                          locale,
+                          initURL,
+                          params: extractedParams,
+                        }
+                      : {
+                          minimalMode: true,
+                          relativeProjectDir: '.',
+                          locale,
+                          initURL,
+                        },
+                });
+              const mod = loadRouteModule(resolvedModPath);
+              if (
+                mod &&
+                typeof (mod as Promise<LoadedRouteModule>).then === 'function'
+              ) {
+                return (mod as Promise<LoadedRouteModule>)
+                  .then(invoke)
+                  .catch(onError);
               }
-
-              const mod = await require(
-                './' +
-                  path.posix.join(
-                    relativeDistDir,
-                    'server',
-                    isAppDir ? 'app' : 'pages',
-                    `${page === '/' ? 'index' : page}.js`
-                  )
-              );
-
-              await mod.handler(req, res, {
-                waitUntil: getRequestContext().waitUntil,
-                requestMeta: {
-                  ...internalMetadata,
-                  minimalMode: true,
-                  // we use '.' for relative project dir since we process.chdir
-                  // to the same directory as the handler file so everything is
-                  // relative to that/project dir
-                  relativeProjectDir: '.',
-                  locale,
-                  initURL,
-                },
-              });
+              const result = invoke(mod as LoadedRouteModule);
+              return result &&
+                typeof (result as Promise<unknown>).then === 'function'
+                ? (result as Promise<unknown>).catch(onError)
+                : result;
             } catch (error) {
-              console.error(`Failed to handle ${req.url}`, error);
-
-              // re-throw the error to allow global handler to decide
-              // how to handle
-              throw error;
+              return onError(error);
             }
           };
         }).toString()

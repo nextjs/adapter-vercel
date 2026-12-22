@@ -304,6 +304,16 @@ describe('node handler route captures', () => {
     }
   );
 
+  it('matches a normalized route template before extracting rewrite params', async () => {
+    const invoke = await setupOptionalCatchallRoute();
+    const invocation = await invoke({
+      url: '/rewritten',
+      matchedPath: '/[locale]/[[...filterSlugs]].rsc',
+    });
+
+    expect(invocation.url).toBe('/rewritten');
+  });
+
   it('does not add captures for an exact route-template match', async () => {
     const invoke = await setupOptionalCatchallRoute();
     const url =
