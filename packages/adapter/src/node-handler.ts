@@ -216,6 +216,7 @@ export const getHandlerSource = (ctx: {
             locale?: string;
             matches?: RegExpMatchArray | null;
             matchedRoute?: MatchedRoute;
+            matched: boolean;
           } {
             // normalize first
             urlPathname = normalizeDataPath(urlPathname);
@@ -243,6 +244,7 @@ export const getHandlerSource = (ctx: {
                   matchedPathname:
                     inversedAppRoutesManifest[route.page] || route.page,
                   locale: normalizeResult.locale,
+                  matched: true,
                 };
               }
             }
@@ -275,6 +277,7 @@ export const getHandlerSource = (ctx: {
                   locale: normalizeResult.locale,
                   matches,
                   matchedRoute: route,
+                  matched: true,
                 };
               }
             }
@@ -284,6 +287,7 @@ export const getHandlerSource = (ctx: {
               matchedPathname:
                 inversedAppRoutesManifest[urlPathname] || urlPathname,
               locale: normalizeResult.locale,
+              matched: false,
             };
           }
 
@@ -457,6 +461,7 @@ export const getHandlerSource = (ctx: {
                 locale,
                 matches,
                 matchedRoute,
+                matched,
               } = matchUrlToPage(urlPathname);
               const isAppDir = page.match(/\/(page|route)$/);
               let addedMatchesToUrl = false;
@@ -484,15 +489,35 @@ export const getHandlerSource = (ctx: {
                 req.url = `${parsedUrl.pathname}${parsedUrl.searchParams.size > 0 ? '?' : ''}${parsedUrl.searchParams.toString()}`;
               }
 
-              const mod = await require(
+              const modulePath =
                 './' +
-                  path.posix.join(
-                    relativeDistDir,
-                    'server',
-                    isAppDir ? 'app' : 'pages',
-                    `${page === '/' ? 'index' : page}.js`
-                  )
-              );
+                path.posix.join(
+                  relativeDistDir,
+                  'server',
+                  isAppDir ? 'app' : 'pages',
+                  `${page === '/' ? 'index' : page}.js`
+                );
+              let mod;
+              try {
+                mod = await require(modulePath);
+              } catch (error) {
+                // An unmatched path (for example one carrying an encoded
+                // separator) falls through matchUrlToPage with its raw
+                // pathname, which has no module on disk. Render the 404
+                // page instead of failing the function with a 500.
+                if (
+                  !matched &&
+                  (error as NodeJS.ErrnoException)?.code ===
+                    'MODULE_NOT_FOUND' &&
+                  (error as Error).message.includes(modulePath)
+                ) {
+                  await routerServerGlobal[RouterServerContextSymbol]?.[
+                    '.'
+                  ]?.render404?.(req, res);
+                  return;
+                }
+                throw error;
+              }
 
               await mod.handler(req, res, {
                 waitUntil: getRequestContext().waitUntil,

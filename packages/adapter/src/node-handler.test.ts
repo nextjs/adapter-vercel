@@ -579,3 +579,187 @@ describe('node handler basePath without x-matched-path', () => {
     expect(invocation.entry).toBe(`${basePath}-archive/route`);
   });
 });
+
+describe('node handler unmatched routes', () => {
+  const originalCwd = process.cwd();
+  const originalNodeEnv = process.env.NODE_ENV;
+  const projectDirs: string[] = [];
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+
+    if (originalNodeEnv === undefined) {
+      delete process.env.NODE_ENV;
+    } else {
+      process.env.NODE_ENV = originalNodeEnv;
+    }
+
+    await Promise.all(
+      projectDirs
+        .splice(0)
+        .map((projectDir) =>
+          fs.rm(projectDir, { recursive: true, force: true })
+        )
+    );
+  });
+
+  async function setupUnmatchedApp() {
+    const projectDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adapter-node-handler-unmatched-')
+    );
+    projectDirs.push(projectDir);
+
+    const distDir = path.join(projectDir, '.next');
+    await fs.mkdir(path.join(projectDir, 'node_modules', 'next'), {
+      recursive: true,
+    });
+
+    const appEntries: Record<string, string> = {
+      '/foo/page': '/foo',
+      '/api/[id]/route': '/api/[id]',
+    };
+    for (const [entry, page] of Object.entries(appEntries)) {
+      const entryFile = path.join(distDir, 'server', 'app', `${entry}.js`);
+      await fs.mkdir(path.dirname(entryFile), { recursive: true });
+      await fs.writeFile(
+        entryFile,
+        `module.exports.handler = async (req, res) => {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ page: ${JSON.stringify(page)}, url: req.url }));
+        };`
+      );
+    }
+
+    const notFoundFile = path.join(distDir, 'server', 'pages', '404.js');
+    await fs.mkdir(path.dirname(notFoundFile), { recursive: true });
+    await fs.writeFile(
+      notFoundFile,
+      `module.exports.handler = async (req, res) => {
+        res.statusCode = 404;
+        res.end('custom 404 page');
+      };`
+    );
+
+    await fs.writeFile(
+      path.join(distDir, 'routes-manifest.json'),
+      JSON.stringify({
+        staticRoutes: [
+          {
+            page: '/foo',
+            regex: '^/foo$',
+            namedRegex: '^/foo$',
+            routeKeys: {},
+          },
+        ],
+        dynamicRoutes: [
+          {
+            page: '/api/[id]',
+            regex: '^/api/(?<nxtPid>[^/]+?)(?:/)?$',
+            namedRegex: '^/api/(?<nxtPid>[^/]+?)(?:/)?$',
+            routeKeys: { nxtPid: 'nxtPid' },
+          },
+        ],
+      })
+    );
+    await fs.writeFile(
+      path.join(distDir, 'app-path-routes-manifest.json'),
+      JSON.stringify(appEntries)
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'package.json'),
+      JSON.stringify({ name: 'next', main: 'setup-node-env.js' })
+    );
+    await fs.writeFile(
+      path.join(projectDir, 'node_modules', 'next', 'setup-node-env.js'),
+      ''
+    );
+
+    const launcherPath = path.join(projectDir, 'launcher.cjs');
+    await fs.writeFile(
+      launcherPath,
+      getHandlerSource({
+        projectRelativeDistDir: '.next',
+        prerenderFallbackFalseMap: {},
+        nextConfig: {},
+      })
+    );
+
+    const launcher = require(launcherPath) as (
+      req: {
+        url: string;
+        method: string;
+        headers: Record<string, string>;
+      },
+      res: {
+        statusCode: number;
+        body?: string;
+        setHeader: (key: string, value: string) => void;
+        end: (body?: string) => void;
+      },
+      internalMetadata: Record<string, unknown>
+    ) => Promise<void>;
+
+    return async function invoke({
+      url,
+      matchedPath,
+    }: {
+      url: string;
+      matchedPath?: string;
+    }): Promise<{ statusCode: number; body?: string }> {
+      const response = {
+        statusCode: 0,
+        body: undefined as string | undefined,
+        setHeader() {},
+        end(body?: string) {
+          this.body = body;
+        },
+      };
+      const headers: Record<string, string> = { host: 'example.test' };
+      if (matchedPath !== undefined) {
+        headers['x-matched-path'] = matchedPath;
+      }
+
+      await launcher({ url, method: 'GET', headers }, response, {});
+
+      return { statusCode: response.statusCode, body: response.body };
+    };
+  }
+
+  it.each([
+    '/foo%5C',
+    '/foo%5c',
+    '/foo%2F',
+    '/foo%5C%5C%5C',
+    '/foo%2F%2F',
+    '/api/x/y%5C',
+    '/missing',
+  ])('renders the 404 page for unmatched path %s', async (url) => {
+    const invoke = await setupUnmatchedApp();
+
+    const response = await invoke({ url });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.body).toBe('custom 404 page');
+  });
+
+  it('renders the 404 page when x-matched-path carries an encoded separator', async () => {
+    const invoke = await setupUnmatchedApp();
+
+    const response = await invoke({
+      url: '/foo%5C',
+      matchedPath: '/foo%5C',
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.body).toBe('custom 404 page');
+  });
+
+  it('still serves a matched route', async () => {
+    const invoke = await setupUnmatchedApp();
+
+    const response = await invoke({ url: '/foo' });
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body ?? '{}')).toMatchObject({ page: '/foo' });
+  });
+});
