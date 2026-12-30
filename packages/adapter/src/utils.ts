@@ -2,9 +2,17 @@ import crypto from 'node:crypto';
 
 import type { NextConfig } from 'next';
 import { makeRe } from 'picomatch';
+import type { ImagesConfig } from './types';
 
-export function getImagesConfig(config: NextConfig) {
+export function getImagesConfig(config: NextConfig): ImagesConfig | undefined {
   const images = config.images || {};
+
+  if (
+    (images.loader ?? 'default') !== 'default' ||
+    images.unoptimized === true
+  ) {
+    return undefined;
+  }
 
   const remotePatterns = (images.remotePatterns || []).map((p) => ({
     protocol: p.protocol?.replace(/:$/, '') as 'http' | 'https' | undefined,
