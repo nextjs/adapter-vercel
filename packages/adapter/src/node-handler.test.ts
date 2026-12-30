@@ -603,7 +603,9 @@ describe('node handler unmatched routes', () => {
     );
   });
 
-  async function setupUnmatchedApp() {
+  async function setupUnmatchedApp(
+    options: { removeEntry?: string; throwingEntry?: string } = {}
+  ) {
     const projectDir = await fs.mkdtemp(
       path.join(os.tmpdir(), 'adapter-node-handler-unmatched-')
     );
@@ -616,14 +618,20 @@ describe('node handler unmatched routes', () => {
 
     const appEntries: Record<string, string> = {
       '/foo/page': '/foo',
+      '/bar/page': '/bar',
       '/api/[id]/route': '/api/[id]',
     };
     for (const [entry, page] of Object.entries(appEntries)) {
+      if (entry === options.removeEntry) {
+        continue;
+      }
       const entryFile = path.join(distDir, 'server', 'app', `${entry}.js`);
       await fs.mkdir(path.dirname(entryFile), { recursive: true });
       await fs.writeFile(
         entryFile,
-        `module.exports.handler = async (req, res) => {
+        entry === options.throwingEntry
+          ? `module.exports = require('./missing-transitive');`
+          : `module.exports.handler = async (req, res) => {
           res.statusCode = 200;
           res.end(JSON.stringify({ page: ${JSON.stringify(page)}, url: req.url }));
         };`
@@ -648,6 +656,12 @@ describe('node handler unmatched routes', () => {
             page: '/foo',
             regex: '^/foo$',
             namedRegex: '^/foo$',
+            routeKeys: {},
+          },
+          {
+            page: '/bar',
+            regex: '^/bar$',
+            namedRegex: '^/bar$',
             routeKeys: {},
           },
         ],
@@ -761,5 +775,21 @@ describe('node handler unmatched routes', () => {
 
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(response.body ?? '{}')).toMatchObject({ page: '/foo' });
+  });
+
+  it('rethrows when a matched route has no page module', async () => {
+    const invoke = await setupUnmatchedApp({ removeEntry: '/foo/page' });
+
+    await expect(invoke({ url: '/foo' })).rejects.toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+  });
+
+  it('rethrows a transitive MODULE_NOT_FOUND from an existing module', async () => {
+    const invoke = await setupUnmatchedApp({ throwingEntry: '/bar/page' });
+
+    await expect(invoke({ url: '/bar' })).rejects.toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
   });
 });

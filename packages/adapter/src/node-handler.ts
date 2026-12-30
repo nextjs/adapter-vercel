@@ -505,15 +505,20 @@ export const getHandlerSource = (ctx: {
                 // separator) falls through matchUrlToPage with its raw
                 // pathname, which has no module on disk. Render the 404
                 // page instead of failing the function with a 500.
+                const render404 =
+                  routerServerGlobal[RouterServerContextSymbol]?.['.']
+                    ?.render404;
+                const message = (error as Error).message;
+                const firstLine =
+                  typeof message === 'string' ? message.split('\n', 1)[0] : '';
                 if (
                   !matched &&
                   (error as NodeJS.ErrnoException)?.code ===
                     'MODULE_NOT_FOUND' &&
-                  (error as Error).message.includes(modulePath)
+                  firstLine.includes(`Cannot find module '${modulePath}'`) &&
+                  typeof render404 === 'function'
                 ) {
-                  await routerServerGlobal[RouterServerContextSymbol]?.[
-                    '.'
-                  ]?.render404?.(req, res);
+                  await render404(req, res);
                   return;
                 }
                 throw error;
