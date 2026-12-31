@@ -97,7 +97,7 @@ export function modifyWithRewriteHeaders(
       }
     }
 
-    if (isAfterFilesRewrite) {
+    if (isAfterFilesRewrite && !protocol) {
       // ensures that userland rewrites are still correctly matched to their special outputs
       // PPR should match .prefetch.rsc, .rsc
       // non-PPR should match .rsc
@@ -108,19 +108,31 @@ export function modifyWithRewriteHeaders(
 
       const rscSuffix = parts.join('|');
 
-      rewrite.src = rewrite.src.replace(
+      const updatedSrc = rewrite.src.replace(
         /(\\\/(\?)?)?\(\?:\\\/\)\?\$$/,
-        `(?:/)?(?<rscsuff>${rscSuffix})?`
+        `(?:/)?(?<rscsuff>${rscSuffix})?$`
       );
 
-      const destQueryIndex = rewrite.dest.indexOf('?');
-      if (destQueryIndex === -1) {
-        rewrite.dest = `${rewrite.dest}$rscsuff`;
-      } else {
-        rewrite.dest = `${rewrite.dest.substring(
-          0,
-          destQueryIndex
-        )}$rscsuff${rewrite.dest.substring(destQueryIndex)}`;
+      if (updatedSrc !== rewrite.src) {
+        rewrite.src = updatedSrc;
+
+        const destQueryIndex = rewrite.dest.indexOf('?');
+        const destHashIndex = rewrite.dest.indexOf('#');
+        const destSuffixIndex =
+          destQueryIndex === -1
+            ? destHashIndex
+            : destHashIndex === -1
+              ? destQueryIndex
+              : Math.min(destQueryIndex, destHashIndex);
+
+        if (destSuffixIndex === -1) {
+          rewrite.dest = `${rewrite.dest}$rscsuff`;
+        } else {
+          rewrite.dest = `${rewrite.dest.substring(
+            0,
+            destSuffixIndex
+          )}$rscsuff${rewrite.dest.substring(destSuffixIndex)}`;
+        }
       }
     }
 
