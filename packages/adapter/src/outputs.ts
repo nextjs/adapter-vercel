@@ -601,6 +601,20 @@ export async function handleNodeOutputs(
     return relPath;
   };
 
+  // Next commonly emits an App Router entry and its RSC variant together.
+  // Retain one candidate, not every function's file map and serialized config.
+  type Candidate = {
+    assets: Record<string, string>;
+    filePath: string;
+    files: Record<string, string>;
+    config?: {
+      hashes?: Record<string, string>;
+      metadata: string;
+      json: string;
+    };
+  };
+  let previous: Candidate | undefined;
+
   await Promise.all(
     nodeOutputs.map(async (output) => {
       await fsSema.acquire();
@@ -610,15 +624,30 @@ export async function handleNodeOutputs(
         `${normalizeIndexPathname(output.pathname, config)}.func`
       );
 
-      const files: Record<string, string> = {};
+      const isApp =
+        output.type === AdapterOutputType.APP_PAGE ||
+        output.type === AdapterOutputType.APP_ROUTE;
+      const { assets, filePath } = output;
+      const sibling =
+        isApp &&
+        previous &&
+        previous.assets === assets &&
+        previous.filePath === filePath
+          ? previous
+          : undefined;
+      const candidate: Candidate = sibling ?? { assets, filePath, files: {} };
+      previous = isApp && !sibling ? candidate : undefined;
+      const { files } = candidate;
       const filesHashes: Record<string, string> | undefined =
         output.assetsHashes;
 
-      for (const [relPath, fsPath] of Object.entries(output.assets)) {
-        files[relPath] = relativeToRepoRoot(fsPath);
+      if (!sibling) {
+        for (const [relPath, fsPath] of Object.entries(assets)) {
+          files[relPath] = relativeToRepoRoot(fsPath);
+        }
+        const entry = path.posix.relative(repoRoot, filePath);
+        files[entry] = entry;
       }
-      files[path.posix.relative(repoRoot, output.filePath)] =
-        path.posix.relative(repoRoot, output.filePath);
       if (hasProjectEnvFiles) {
         Object.assign(files, envFilePathMap);
         if (filesHashes) {
@@ -721,10 +750,30 @@ export async function handleNodeOutputs(
         fileHashes: filesHashes,
       };
 
-      await writeIfNotExists(
-        path.join(functionDir, `.vc-config.json`),
-        JSON.stringify(nodeConfig, null, 2)
-      );
+      // Resolve options for both routes. Only the large maps can be compared
+      // by identity; compare the rest including field order before reusing JSON.
+      let json: string;
+      if (isApp) {
+        const metadata = JSON.stringify({
+          ...nodeConfig,
+          filePathMap: null,
+          fileHashes: null,
+        });
+        const cached = candidate.config;
+        if (
+          cached &&
+          cached.hashes === filesHashes &&
+          cached.metadata === metadata
+        ) {
+          json = cached.json;
+        } else {
+          json = JSON.stringify(nodeConfig, null, 2);
+          candidate.config = { hashes: filesHashes, metadata, json };
+        }
+      } else {
+        json = JSON.stringify(nodeConfig, null, 2);
+      }
+      await writeIfNotExists(path.join(functionDir, `.vc-config.json`), json);
 
       fsSema.release();
     })
