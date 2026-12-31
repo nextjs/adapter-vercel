@@ -156,6 +156,57 @@ describe('handleNodeOutputs automatic fetch instrumentation', () => {
     }
   });
 
+  it('maps own traced assets and merges the 404 assets for Pages routes', async () => {
+    const vercelOutputDir = path.join(distDir, 'output');
+    const page = {
+      type: AdapterOutputType.PAGES,
+      runtime: 'nodejs',
+      id: '/example',
+      pathname: '/example',
+      sourcePage: '/example',
+      filePath: path.join(distDir, 'example.js'),
+      assets: { 'page.js': path.join(projectDir, 'src/page.js') },
+      assetsHashes: { 'page.js': 'page-hash' },
+      config: {},
+    } satisfies FuncOutputs[number];
+    Object.setPrototypeOf(page.assets, {
+      inherited: path.join(projectDir, 'unused'),
+    });
+    const notFound = {
+      ...page,
+      id: '/404',
+      pathname: '/404',
+      sourcePage: '/404',
+      filePath: path.join(distDir, '404.js'),
+      assets: { 'missing.js': path.join(projectDir, 'src/missing.js') },
+      assetsHashes: { 'missing.js': '404-hash' },
+    };
+    await handleNodeOutputs([page, notFound], {
+      config: {},
+      distDir,
+      repoRoot: projectDir,
+      projectDir,
+      nextVersion: '16.6.0',
+      prerenderFallbackFalseMap: {},
+      vercelOutputDir,
+    });
+    const config = JSON.parse(
+      await fs.readFile(
+        path.join(vercelOutputDir, 'functions/example.func/.vc-config.json'),
+        'utf8'
+      )
+    );
+    expect(config.filePathMap).toMatchObject({
+      'page.js': 'src/page.js',
+      'missing.js': 'src/missing.js',
+    });
+    expect(config.filePathMap).not.toHaveProperty('inherited');
+    expect(config.fileHashes).toMatchObject({
+      'page.js': 'page-hash',
+      'missing.js': '404-hash',
+    });
+  });
+
   it('disables automatic fetch instrumentation when default tracing was injected', async () => {
     vi.stubEnv('VERCEL_TRACING_DISABLE_AUTOMATIC_FETCH_INSTRUMENTATION', '');
     const output = {

@@ -614,8 +614,10 @@ export async function handleNodeOutputs(
       const filesHashes: Record<string, string> | undefined =
         output.assetsHashes;
 
-      for (const [relPath, fsPath] of Object.entries(output.assets)) {
-        files[relPath] = relativeToRepoRoot(fsPath);
+      // Avoid allocating a [key, value] pair per traced file per function.
+      const { assets } = output;
+      for (const relPath of Object.keys(assets)) {
+        files[relPath] = relativeToRepoRoot(assets[relPath]);
       }
       files[path.posix.relative(repoRoot, output.filePath)] =
         path.posix.relative(repoRoot, output.filePath);
@@ -632,10 +634,9 @@ export async function handleNodeOutputs(
         const notFoundOutput = pages404Output || pagesErrorOutput;
 
         if (notFoundOutput) {
-          for (const [relPath, fsPath] of Object.entries(
-            notFoundOutput.assets
-          )) {
-            files[relPath] = relativeToRepoRoot(fsPath);
+          const notFoundAssets = notFoundOutput.assets;
+          for (const relPath of Object.keys(notFoundAssets)) {
+            files[relPath] = relativeToRepoRoot(notFoundAssets[relPath]);
             if (filesHashes) {
               filesHashes[relPath] = notFoundOutput.assetsHashes?.[relPath];
             }
