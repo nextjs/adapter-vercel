@@ -204,11 +204,6 @@ const myAdapter: NextAdapter = {
       vercelOutputDir,
       config
     );
-    await handleStaticOutputs(outputs.staticFiles, {
-      config,
-      vercelConfig,
-      vercelOutputDir,
-    });
 
     const nodeOutputsParentMap = new Map<string, FuncOutputs[0]>();
     const edgeOutputs: FuncOutputs = [];
@@ -317,17 +312,29 @@ const myAdapter: NextAdapter = {
       });
     }
 
-    // handle node functions
-    await handleNodeOutputs(nodeOutputs, {
-      config,
-      distDir,
-      repoRoot,
-      projectDir,
-      nextVersion,
-      vercelOutputDir,
-      prerenderFallbackFalseMap,
-      disableAutomaticFetchInstrumentation,
-    });
+    // Public files must precede static overrides. Static links and Node function
+    // configs have separate output trees; overlap the I/O with serialization.
+    // Wait for both handlers and preserve static-first error priority.
+    const writes = await Promise.allSettled([
+      handleStaticOutputs(outputs.staticFiles, {
+        config,
+        vercelConfig,
+        vercelOutputDir,
+      }),
+      handleNodeOutputs(nodeOutputs, {
+        config,
+        distDir,
+        repoRoot,
+        projectDir,
+        nextVersion,
+        vercelOutputDir,
+        prerenderFallbackFalseMap,
+        disableAutomaticFetchInstrumentation,
+      }),
+    ]);
+    for (const write of writes) {
+      if (write.status === 'rejected') throw write.reason;
+    }
 
     await handleGoOutputs(goOutputs, {
       config,
