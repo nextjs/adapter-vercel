@@ -156,6 +156,69 @@ describe('handleNodeOutputs automatic fetch instrumentation', () => {
     }
   });
 
+  it.each(['same', 'duration', 'hash', 'entry', 'assets', 'type'] as const)(
+    'writes separate App Router configs for siblings: %s',
+    async (change) => {
+      const vercelOutputDir = path.join(distDir, 'output');
+      const first = {
+        id: '/example',
+        type: AdapterOutputType.APP_PAGE,
+        pathname: '/example',
+        sourcePage: '/example/page',
+        filePath: path.join(distDir, 'entry.js'),
+        runtime: 'nodejs',
+        assets: { 'asset.js': path.join(projectDir, 'src', 'asset.js') },
+        assetsHashes: { 'asset.js': 'hash1' },
+        config: { maxDuration: 10 },
+      } satisfies FuncOutputs[number];
+      const second: FuncOutputs[number] = {
+        ...first,
+        id: '/example.rsc',
+        pathname: '/example.rsc',
+        type: change === 'type' ? AdapterOutputType.APP_ROUTE : first.type,
+        filePath:
+          change === 'entry' ? path.join(distDir, 'other.js') : first.filePath,
+        config: change === 'duration' ? { maxDuration: 20 } : first.config,
+        assets:
+          change === 'assets'
+            ? { 'asset.js': path.join(projectDir, 'different.js') }
+            : first.assets,
+        assetsHashes:
+          change === 'hash' ? { 'asset.js': 'hash2' } : first.assetsHashes,
+      };
+      await handleNodeOutputs([first, second], {
+        config: {},
+        distDir,
+        repoRoot: projectDir,
+        projectDir,
+        nextVersion: '16.6.0',
+        prerenderFallbackFalseMap: {},
+        vercelOutputDir,
+      });
+      const read = async (name: string) => {
+        const dir = path.join(vercelOutputDir, 'functions', `${name}.func`);
+        expect((await fs.lstat(dir)).isDirectory()).toBe(true);
+        const file = path.join(dir, '.vc-config.json');
+        expect((await fs.lstat(file)).isFile()).toBe(true);
+        return fs.readFile(file, 'utf8');
+      };
+      const a = await read('example');
+      const b = await read('example.rsc');
+      const expected = JSON.parse(a);
+      if (change === 'duration') expected.maxDuration = 20;
+      if (change === 'type') expected.operationType = 'API';
+      if (change === 'hash') expected.fileHashes['asset.js'] = 'hash2';
+      if (change === 'entry') {
+        delete expected.filePathMap['.next/entry.js'];
+        expected.filePathMap['.next/other.js'] = '.next/other.js';
+      }
+      if (change === 'assets')
+        expected.filePathMap['asset.js'] = 'different.js';
+      expect(JSON.parse(b)).toEqual(expected);
+      if (change === 'same') expect(b).toBe(a);
+    }
+  );
+
   it('disables automatic fetch instrumentation when default tracing was injected', async () => {
     vi.stubEnv('VERCEL_TRACING_DISABLE_AUTOMATIC_FETCH_INSTRUMENTATION', '');
     const output = {
